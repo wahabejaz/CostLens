@@ -1,0 +1,171 @@
+{
+  "name": "costlens",
+  "displayName": "CostLens",
+  "description": "Intelligent project-level code cost analysis and optimization extension for Python and C++.",
+  "version": "0.1.0",
+  "publisher": "costlens",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Linters",
+    "Programming Languages",
+    "Other"
+  ],
+  "keywords": [
+    "performance",
+    "complexity",
+    "static analysis",
+    "profiler",
+    "optimization",
+    "python",
+    "cpp"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "costlens-sidebar",
+          "title": "CostLens",
+          "icon": "resources/costlens-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "costlens-sidebar": [
+        {
+          "id": "costlens.dashboard",
+          "name": "Dashboard"
+        },
+        {
+          "id": "costlens.findings",
+          "name": "Findings"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "costlens.scanProject",
+        "title": "CostLens: Scan Entire Project",
+        "icon": "$(search)"
+      },
+      {
+        "command": "costlens.refreshDashboard",
+        "title": "CostLens: Refresh Dashboard",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "costlens.clearResults",
+        "title": "CostLens: Clear Results",
+        "icon": "$(clear-all)"
+      },
+      {
+        "command": "costlens.openSettings",
+        "title": "CostLens: Configure Ignore Patterns",
+        "icon": "$(settings-gear)"
+      },
+      {
+        "command": "costlens.openFileLocation",
+        "title": "CostLens: Open Source Location"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "costlens.scanProject",
+          "when": "view == costlens.dashboard",
+          "group": "navigation@1"
+        },
+        {
+          "command": "costlens.refreshDashboard",
+          "when": "view == costlens.dashboard",
+          "group": "navigation@2"
+        },
+        {
+          "command": "costlens.openSettings",
+          "when": "view == costlens.dashboard",
+          "group": "navigation@3"
+        },
+        {
+          "command": "costlens.clearResults",
+          "when": "view == costlens.findings",
+          "group": "navigation@1"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "CostLens",
+      "properties": {
+        "costlens.excludePatterns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "**/.git/**",
+            "**/.venv/**",
+            "**/venv/**",
+            "**/env/**",
+            "**/__pycache__/**",
+            "**/node_modules/**",
+            "**/build/**",
+            "**/dist/**",
+            "**/out/**",
+            "**/target/**",
+            "**/.pytest_cache/**",
+            "**/.mypy_cache/**",
+            "**/.tox/**",
+            "**/.vscode-test/**",
+            "**/CMakeFiles/**"
+          ],
+          "description": "Glob patterns for directories and files to exclude during project scanning."
+        },
+        "costlens.respectGitignore": {
+          "type": "boolean",
+          "default": true,
+          "description": "Respect top-level .gitignore patterns when discovering project files."
+        },
+        "costlens.maxFileSizeKB": {
+          "type": "number",
+          "default": 1024,
+          "minimum": 16,
+          "description": "Maximum source file size in KB to inspect during scanning."
+        },
+        "costlens.pythonPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to the Python interpreter used for static analysis and profiling."
+        },
+        "costlens.executionTimeoutMs": {
+          "type": "number",
+          "default": 30000,
+          "minimum": 1000,
+          "description": "Timeout in milliseconds for external analysis, profiling, and benchmark subprocesses."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc -p ./ --noEmit",
+    "compile": "tsc -p ./ --noEmit && node esbuild.config.mjs",
+    "watch": "node esbuild.config.mjs --watch",
+    "compile-tests": "tsc -p tsconfig.test.json",
+    "test:unit": "npm run compile-tests && mocha \"out-test/test/unit/**/*.test.js\"",
+    "test:ext": "npm run compile && npm run compile-tests && node out-test/test/integration/runTest.js",
+    "test": "npm run compile && npm run test:unit"
+  },
+  "devDependencies": {
+    "@types/mocha": "^10.0.10",
+    "@types/node": "^20.17.19",
+    "@types/vscode": "^1.85.0",
+    "@vscode/test-electron": "^2.4.1",
+    "esbuild": "^0.24.2",
+    "mocha": "^10.8.2",
+    "typescript": "^5.7.3"
+  }
+}

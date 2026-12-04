@@ -1,0 +1,10 @@
+node_modules/
+dist/
+out/
+out-test/
+.vscode-test/
+*.vsix
+.costlens/
+coverage/
+.DS_Store
+Thumbs.db

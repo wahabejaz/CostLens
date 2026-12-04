@@ -1,0 +1,188 @@
+export type SupportedLanguage = 'python' | 'cpp';
+
+export type ProjectLanguageMode = 'python' | 'cpp' | 'mixed' | 'none';
+
+export type FindingSeverity = 'critical' | 'high' | 'medium' | 'low';
+
+export type ConfidenceLevel = 'high' | 'medium' | 'low';
+
+export type FindingCategory =
+  | 'nested-loop'
+  | 'high-complexity'
+  | 'repeated-computation'
+  | 'inefficient-lookup'
+  | 'inefficient-algorithm'
+  | 'memory-allocation'
+  | 'recursion'
+  | 'io-or-blocking'
+  | 'other';
+
+export interface SourcePosition {
+  /** 1-based line number */
+  line: number;
+  /** 1-based column number */
+  column: number;
+}
+
+export interface SourceRange {
+  start: SourcePosition;
+  end: SourcePosition;
+}
+
+export interface HalsteadMetrics {
+  vocabulary: number;
+  length: number;
+  volume: number;
+  difficulty: number;
+  effort: number;
+}
+
+/**
+ * Static estimates produced without executing user code.
+ * Kept strictly separate from RuntimeMetrics.
+ */
+export interface StaticMetrics {
+  isEstimate: true;
+  timeComplexity?: string;
+  spaceComplexity?: string;
+  estimatedOperations?: string;
+  loopNestingDepth?: number;
+  cyclomaticComplexity?: number;
+  halstead?: HalsteadMetrics;
+  confidence: ConfidenceLevel;
+  confidenceReason: string;
+}
+
+export interface RuntimeEnvironment {
+  os: string;
+  runtimeOrCompilerVersion: string;
+  compilerFlags?: string[];
+  inputDescription: string;
+  profilerTool: string;
+  toolVersion: string;
+  limitations: string[];
+}
+
+/**
+ * Measured execution metrics collected by runtime profilers.
+ */
+export interface RuntimeMetrics {
+  confirmedBottleneck: boolean;
+  selfTimeMs?: number;
+  totalTimeMs?: number;
+  cpuPercent?: number;
+  peakMemoryBytes?: number;
+  allocatedBytes?: number;
+  callCount?: number;
+  environment: RuntimeEnvironment;
+}
+
+export interface CorrelationInfo {
+  status: 'confirmed' | 'unconfirmed-hotspot' | 'low-runtime-impact' | 'runtime-only' | 'not-profiled';
+  explanation: string;
+}
+
+export type CorrectnessStatus = 'unverified' | 'passed' | 'failed' | 'inconclusive';
+
+export interface BenchmarkMetrics {
+  runs: number;
+  warmupRuns: number;
+  originalMedianMs: number;
+  optimizedMedianMs: number;
+  originalStdDevMs?: number;
+  optimizedStdDevMs?: number;
+  originalPeakMemoryBytes?: number;
+  optimizedPeakMemoryBytes?: number;
+  speedupFactor: number;
+  memoryDeltaBytes?: number;
+  environment: RuntimeEnvironment;
+}
+
+export interface OptimizationInfo {
+  ruleId: string;
+  strategyTitle: string;
+  explanation: string;
+  assumptions: string[];
+  candidateFilePath?: string;
+  candidateCode?: string;
+  correctnessStatus: CorrectnessStatus;
+  correctnessDetails?: string;
+  benchmark?: BenchmarkMetrics;
+}
+
+/**
+ * Unified Internal Representation (IR) for both Python and C++ findings.
+ */
+export interface CostFinding {
+  id: string;
+  language: SupportedLanguage;
+  filePath: string;
+  relativePath: string;
+  functionName?: string;
+  range: SourceRange;
+  category: FindingCategory;
+  severity: FindingSeverity;
+  sourceTool: string;
+  title: string;
+  explanation: string;
+  rationale: string;
+  suggestedImprovement: string;
+  staticMetrics?: StaticMetrics;
+  runtimeMetrics?: RuntimeMetrics;
+  correlation?: CorrelationInfo;
+  optimization?: OptimizationInfo;
+}
+
+export interface ScannedFileInfo {
+  filePath: string;
+  relativePath: string;
+  language: SupportedLanguage;
+  sizeBytes: number;
+  lineCount: number;
+}
+
+export interface DetectedConfigFile {
+  relativePath: string;
+  kind:
+    | 'python-pyproject'
+    | 'python-requirements'
+    | 'python-setup'
+    | 'python-pipfile'
+    | 'cpp-cmake'
+    | 'cpp-compile-commands'
+    | 'cpp-makefile'
+    | 'cpp-meson'
+    | 'cpp-clang-tidy'
+    | 'cpp-vcpkg'
+    | 'cpp-conan';
+}
+
+export interface DetectedDependency {
+  name: string;
+  sourceFile: string;
+  ecosystem: SupportedLanguage;
+}
+
+export interface SkippedFileNotice {
+  relativePath: string;
+  reason: 'size-limit' | 'read-error';
+  detail?: string;
+}
+
+export interface ProjectScanSummary {
+  projectName: string;
+  rootPath: string;
+  languageMode: ProjectLanguageMode;
+  scannedAt: string;
+  durationMs: number;
+  totalFilesScanned: number;
+  totalLinesOfCode: number;
+  pythonFileCount: number;
+  cppFileCount: number;
+  files: ScannedFileInfo[];
+  detectedConfigs: DetectedConfigFile[];
+  dependencies: DetectedDependency[];
+  skippedFiles: SkippedFileNotice[];
+  excludedCount: number;
+  cancelled: boolean;
+}
