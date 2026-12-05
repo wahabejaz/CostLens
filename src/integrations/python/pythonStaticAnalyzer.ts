@@ -188,11 +188,12 @@ export async function runPythonStaticAnalyzers(options: {
   let radonResults: RawRadonFileResult[] = [];
   if (options.toolchain.radon.available) {
     const radonScript = path.join(scriptsDir, 'radon_adapter.py');
+    const radonPython = options.toolchain.radon.python ?? python;
     const radonPayload = await runPythonJsonScript<{
       available: boolean;
       error: string | null;
       results: RawRadonFileResult[];
-    }>(python, radonScript, { files: safeFiles }, timeoutMs);
+    }>(radonPython, radonScript, { files: safeFiles }, timeoutMs);
 
     if (!radonPayload.available) {
       limitations.push(radonPayload.error ?? 'Radon unavailable during execution.');

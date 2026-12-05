@@ -111,7 +111,9 @@ export class DashboardTreeProvider implements vscode.TreeDataProvider<DashboardI
           description: tc.python
             ? `Python ${tc.python.version} | Radon: ${tc.radon.available ? `v${tc.radon.version}` : 'missing'}`
             : 'Python not found',
-          tooltip: tc.radon.installHint ? `Install Radon: ${tc.radon.installHint}` : undefined,
+          tooltip: tc.radon.installHint
+            ? `Install Radon: ${tc.radon.installHint}`
+            : tc.radon.reason,
           iconId: tc.radon.available ? 'check' : 'info',
         })
       );

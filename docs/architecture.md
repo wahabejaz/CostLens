@@ -8,7 +8,7 @@ Its central design rule is **separation of concerns**:
 1. **Extension UI & Providers** (`src/extension.ts`, `src/providers/`, `src/commands/`) handle VS Code presentation (TreeView, Diagnostics, CodeLens, Hover, Code Actions, Decorations, Webview reports) and user commands.
 2. **Project Scanner** (`src/scanner/`) discovers files, languages, configs, and dependencies non-destructively.
 3. **Tool Integrations** (`src/integrations/`) isolate language-specific external tools:
-   - `toolManager.ts` probes Python interpreters (`.venv`, `costlens.pythonPath`, system Python) and optional libraries (`radon`), providing actionable install guidance when missing.
+   - `toolManager.ts` probes Python interpreters (`costlens.pythonPath`, project `.venv`/`venv`/`env`, and system Python) and resolves optional static tools like `radon` across fallback interpreters when absent from a project's virtual environment, providing actionable install guidance when unavailable everywhere.
    - `src/integrations/python/pythonStaticAnalyzer.ts` bridges to `python/ast_analyzer.py` and `python/radon_adapter.py` via stdin/stdout JSON.
    - `src/integrations/cpp/` (Phase 6) will house Clang/clang-tidy/Callgrind/Google Benchmark adapters.
 4. **Core Intelligence** (`src/core/`) normalizes tool outputs into the Unified Internal Representation (`CostFinding`) in `findings.ts` and performs cost modeling (`costModel.ts`), static/runtime correlation (Phase 3), and optimization selection (Phase 4).
