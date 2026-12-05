@@ -104,6 +104,39 @@ export class CostLensHoverProvider implements vscode.HoverProvider {
 
       md.appendMarkdown(`\n**Why it may be expensive:** ${f.rationale}\n\n`);
       md.appendMarkdown(`**Suggested improvement:** ${f.suggestedImprovement}`);
+
+      if (f.optimization) {
+        const opt = f.optimization;
+        const optSourceLabel =
+          opt.evidenceSource === 'profiler-confirmed'
+            ? 'Profiler-Confirmed'
+            : 'Static Estimate';
+        md.appendMarkdown(
+          `\n\n#### Optimization Recommendation [${optSourceLabel} | Priority ${opt.priorityScore}/100]\n`
+        );
+        md.appendMarkdown(`- **Strategy (\`${opt.category}\`):** ${opt.title}\n`);
+        md.appendMarkdown(`- **Rationale:** ${opt.rationale}\n`);
+        if (opt.expectedComplexityDelta) {
+          md.appendMarkdown(
+            `- **Expected Structural/Complexity Delta:** \`${opt.expectedComplexityDelta}\` *(symbolic estimate, not a measured benchmark)*\n`
+          );
+        }
+        if (opt.behaviorPreservationNotes.length > 0) {
+          md.appendMarkdown(
+            `- **Behavior Preservation:** ${opt.behaviorPreservationNotes.join(' ')}\n`
+          );
+        }
+        if (opt.edgeCaseWarnings.length > 0) {
+          md.appendMarkdown(
+            `- **Caveats & Edge Cases:** ${opt.edgeCaseWarnings.join(' ')}\n`
+          );
+        }
+        if (opt.editPreview) {
+          md.appendMarkdown(
+            `\n*Use CodeLens or Quick Fix (\`CostLens: Optimize This Function\`) to review the side-by-side diff before applying.*\n`
+          );
+        }
+      }
     }
 
     return new vscode.Hover(md);

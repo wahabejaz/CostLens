@@ -1,5 +1,9 @@
 import { CostFinding } from '../core/findings';
-import { PostExecutionReport, PreExecutionReport } from './reportBuilder';
+import {
+  OptimizationRecommendationEntry,
+  PostExecutionReport,
+  PreExecutionReport,
+} from './reportBuilder';
 
 export function escapeHtml(value: string): string {
   return value
@@ -8,6 +12,61 @@ export function escapeHtml(value: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+function renderOptimizationRecommendationsRows(
+  items: readonly OptimizationRecommendationEntry[],
+  includeMeasuredColumn: boolean
+): string {
+  const colCount = includeMeasuredColumn ? 7 : 6;
+  if (items.length === 0) {
+    return `<tr><td colspan="${colCount}" class="muted">No optimization recommendations generated.</td></tr>`;
+  }
+  return items
+    .map((item) => {
+      const evidenceBadge =
+        item.evidenceSource === 'profiler-confirmed'
+          ? '<span class="badge badge-confirmed">Profiler-Confirmed</span>'
+          : '<span class="badge badge-estimate">Static Estimate</span>';
+      const caveats = [
+        ...item.behaviorPreservationNotes.map((n) => `<li><strong>Behavior:</strong> ${escapeHtml(n)}</li>`),
+        ...item.edgeCaseWarnings.map((w) => `<li><strong>Caveat:</strong> ${escapeHtml(w)}</li>`),
+      ].join('');
+      const snippetHtml =
+        item.originalSnippet && item.suggestedSnippet
+          ? `<details><summary>Preview diff snippet</summary><div class="snippet-grid"><div><div class="muted">Original</div><pre><code>${escapeHtml(item.originalSnippet)}</code></pre></div><div><div class="muted">Suggested</div><pre><code>${escapeHtml(item.suggestedSnippet)}</code></pre></div></div></details>`
+          : '';
+      const measuredCell = includeMeasuredColumn
+        ? `<td><code>${escapeHtml(item.measuredSummary ?? 'Not executed / N/A')}</code></td>`
+        : '';
+
+      return `<tr>
+        <td>${evidenceBadge}<div class="muted">Priority ${item.priorityScore}/100</div></td>
+        <td><code>${escapeHtml(item.relativePath)}:${item.line}</code>${
+          item.functionName ? `<div class="muted">${escapeHtml(item.functionName)}</div>` : ''
+        }</td>
+        <td><strong>${escapeHtml(item.title)}</strong><div class="muted">${escapeHtml(item.category)} &bull; <code>${escapeHtml(item.ruleId)}</code></div><div class="muted">${escapeHtml(item.rationale)}</div>${snippetHtml}</td>
+        <td><code>${escapeHtml(item.expectedComplexityDelta ?? item.staticComplexity ?? '—')}</code></td>
+        ${measuredCell}
+        <td><ul class="notes-list">${caveats || '<li class="muted">None</li>'}</ul></td>
+      </tr>`;
+    })
+    .join('\n');
+}
+
+function renderOptimizationRecommendationsCard(
+  items: readonly OptimizationRecommendationEntry[],
+  includeMeasuredColumn: boolean
+): string {
+  const measuredHeader = includeMeasuredColumn ? '<th>Measured Runtime</th>' : '';
+  return `<section class="card">
+    <h2>Optimization Recommendations (${items.length})</h2>
+    <p class="muted">Recommendations backed by <strong>Profiler-Confirmed</strong> runtime bottlenecks are ranked ahead of <strong>Static Estimate</strong> candidates. Expected complexity deltas are structural/asymptotic estimates; benchmark verification occurs after applying changes.</p>
+    <table>
+      <thead><tr><th>Evidence &amp; Priority</th><th>Location</th><th>Recommendation &amp; Rationale</th><th>Expected Delta (Estimate)</th>${measuredHeader}<th>Behavior &amp; Edge-Case Caveats</th></tr></thead>
+      <tbody>${renderOptimizationRecommendationsRows(items, includeMeasuredColumn)}</tbody>
+    </table>
+  </section>`;
 }
 
 function renderFindingRows(findings: CostFinding[]): string {
@@ -121,6 +180,11 @@ export function renderPreExecutionReportHtml(
     .badge-high { background: #7a3808; color: #ffe0c2; }
     .badge-medium { background: #5e4b08; color: #fff1b8; }
     .badge-low { background: #1d3d5c; color: #cfe8ff; }
+    .badge-confirmed { background: #1e5c34; color: #c7f9d4; }
+    .badge-estimate { background: #2c3e55; color: #d6e9ff; }
+    .notes-list { margin: 0; padding-left: 16px; font-size: 12px; }
+    .snippet-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 6px; }
+    pre { margin: 4px 0 0 0; padding: 8px; background: rgba(0,0,0,0.25); border: 1px solid var(--border); border-radius: 6px; overflow-x: auto; }
     .btn { background: var(--accent); color: #09131d; border: none; padding: 8px 14px; border-radius: 6px; font-weight: 600; cursor: pointer; }
     code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
   </style>
@@ -174,6 +238,8 @@ export function renderPreExecutionReportHtml(
       <tbody>${renderFindingRows([...report.cpuConcerns, ...report.memoryConcerns])}</tbody>
     </table>
   </section>
+
+  ${renderOptimizationRecommendationsCard(report.optimizationRecommendations, false)}
 
   ${parseErrorsHtml}
 
@@ -324,6 +390,11 @@ export function renderPostExecutionReportHtml(
     .badge-high { background: #7a3808; color: #ffe0c2; }
     .badge-medium { background: #5e4b08; color: #fff1b8; }
     .badge-low { background: #1d3d5c; color: #cfe8ff; }
+    .badge-confirmed { background: #1e5c34; color: #c7f9d4; }
+    .badge-estimate { background: #2c3e55; color: #d6e9ff; }
+    .notes-list { margin: 0; padding-left: 16px; font-size: 12px; }
+    .snippet-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 6px; }
+    pre { margin: 4px 0 0 0; padding: 8px; background: rgba(0,0,0,0.25); border: 1px solid var(--border); border-radius: 6px; overflow-x: auto; }
     .btn { background: var(--accent); color: #09131d; border: none; padding: 8px 14px; border-radius: 6px; font-weight: 600; cursor: pointer; }
     code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
   </style>
@@ -398,6 +469,8 @@ export function renderPostExecutionReportHtml(
       <tbody>${renderCorrelatedRows(report.unconfirmedStaticHotspots)}</tbody>
     </table>
   </section>
+
+  ${renderOptimizationRecommendationsCard(report.optimizationRecommendations, true)}
 
   <section class="card">
     <h2>Profiler Limitations &amp; Measurement Notes</h2>

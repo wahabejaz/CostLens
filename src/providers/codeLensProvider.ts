@@ -1,6 +1,27 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { CostFinding } from '../core/findings';
+import { rankOptimizationFindings } from '../core/optimizationEngine';
 import { WorkspaceStateStore } from '../utils/workspaceState';
+
+function buildOptimizeLens(range: vscode.Range, fnFindings: readonly CostFinding[]): vscode.CodeLens | undefined {
+  const ranked = rankOptimizationFindings(fnFindings);
+  if (ranked.length === 0) {
+    return undefined;
+  }
+  const best = ranked[0];
+  const opt = best.optimization!;
+  const evidenceTag =
+    opt.evidenceSource === 'profiler-confirmed' ? 'Profiler-Confirmed' : 'Static Estimate';
+  const caveat = opt.edgeCaseWarnings[0] ? ` | Caveat: ${opt.edgeCaseWarnings[0]}` : '';
+  const extraCount = ranked.length > 1 ? ` (+${ranked.length - 1} more)` : '';
+  return new vscode.CodeLens(range, {
+    title: `Optimize This Function: ${opt.title} [${evidenceTag}]${extraCount}`,
+    command: 'costlens.optimizeFunction',
+    arguments: [best.id],
+    tooltip: `${opt.rationale}${caveat}`,
+  });
+}
 
 export class CostLensCodeLensProvider implements vscode.CodeLensProvider {
   private readonly onDidChangeEmitter = new vscode.EventEmitter<void>();
@@ -80,6 +101,11 @@ export class CostLensCodeLensProvider implements vscode.CodeLensProvider {
             : 'Open CostLens Pre-Execution Cost Report',
         })
       );
+
+      const optimizeLens = buildOptimizeLens(range, fnFindings);
+      if (optimizeLens) {
+        lenses.push(optimizeLens);
+      }
     }
 
     // Surface runtime-only confirmed hotspots for functions not in static analysis summary
@@ -92,13 +118,21 @@ export class CostLensCodeLensProvider implements vscode.CodeLensProvider {
         continue;
       }
       const col = Math.max(0, pf.range.start.column - 1);
+      const pfRange = new vscode.Range(line, col, line, col);
       lenses.push(
-        new vscode.CodeLens(new vscode.Range(line, col, line, col), {
+        new vscode.CodeLens(pfRange, {
           title: `CostLens: Measured ${pf.totalTimeMs.toFixed(1)} ms (${pf.cpuPercent}% CPU) [Profiler Confirmed]`,
           command: 'costlens.generatePostReport',
           tooltip: 'Open CostLens Post-Execution Cost Report',
         })
       );
+      const pfFindings = fileFindings.filter(
+        (f) => f.functionName === pf.qualifiedName || f.range.start.line === pf.range.start.line
+      );
+      const optimizeLens = buildOptimizeLens(pfRange, pfFindings);
+      if (optimizeLens) {
+        lenses.push(optimizeLens);
+      }
     }
 
     return lenses;

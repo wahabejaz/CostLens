@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { normalizePythonStaticAnalysis } from '../core/costModel';
+import { generateOptimizationSuggestions } from '../core/optimizationEngine';
 import { runPythonStaticAnalyzers } from '../integrations/python/pythonStaticAnalyzer';
 import { detectPythonToolchain } from '../integrations/toolManager';
 import { Logger } from '../utils/logger';
@@ -95,6 +96,13 @@ export async function runAnalyzeProjectCommand(
           durationMs: Date.now() - startTime,
           cyclomaticThreshold,
         });
+        const enrichedFindings = generateOptimizationSuggestions(normalized.findings, {
+          rootPath: scanSummary.rootPath,
+        });
+        normalized.findings = enrichedFindings;
+        normalized.summary.optimizationOpportunitiesCount = enrichedFindings.filter((f) =>
+          Boolean(f.optimization)
+        ).length;
 
         return { toolchain, normalized };
       }

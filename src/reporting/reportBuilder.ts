@@ -1,13 +1,101 @@
 import {
   AnalyzedFunctionSummary,
   CostFinding,
+  EvidenceSource,
+  FindingSeverity,
+  OptimizationCategory,
   ProfiledFunctionSummary,
   ProjectScanSummary,
   RuntimeEnvironment,
   RuntimeProfilingSummary,
   StaticAnalysisSummary,
 } from '../core/findings';
+import {
+  generateOptimizationSuggestions,
+  rankOptimizationFindings,
+} from '../core/optimizationEngine';
 import { PythonToolchainStatus } from '../integrations/toolManager';
+
+export interface OptimizationRecommendationEntry {
+  findingId: string;
+  relativePath: string;
+  line: number;
+  functionName?: string;
+  severity: FindingSeverity;
+  evidenceSource: EvidenceSource;
+  evidenceLabel: 'Profiler-Confirmed' | 'Static Estimate';
+  priorityScore: number;
+  ruleId: string;
+  title: string;
+  category: OptimizationCategory;
+  rationale: string;
+  expectedComplexityDelta?: string;
+  behaviorPreservationNotes: string[];
+  edgeCaseWarnings: string[];
+  originalSnippet?: string;
+  suggestedSnippet?: string;
+  staticComplexity?: string;
+  measuredSummary?: string;
+}
+
+function formatMeasuredSummary(finding: CostFinding): string | undefined {
+  const rm = finding.runtimeMetrics;
+  if (!rm) {
+    return undefined;
+  }
+  const parts: string[] = [];
+  if (rm.totalTimeMs !== undefined) {
+    parts.push(`${rm.totalTimeMs.toFixed(2)} ms`);
+  }
+  if (rm.cpuPercent !== undefined) {
+    parts.push(`${rm.cpuPercent}% CPU`);
+  }
+  if (rm.allocatedBytes !== undefined && rm.allocatedBytes > 0) {
+    parts.push(`${(rm.allocatedBytes / (1024 * 1024)).toFixed(2)} MiB`);
+  }
+  if (rm.callCount !== undefined) {
+    parts.push(`${rm.callCount} calls`);
+  }
+  return parts.length > 0 ? parts.join(' | ') : undefined;
+}
+
+function buildOptimizationRecommendations(
+  findings: readonly CostFinding[],
+  rootPath?: string
+): OptimizationRecommendationEntry[] {
+  const enriched = findings.map((f) =>
+    f.optimization ? f : generateOptimizationSuggestions([f], { rootPath })[0]
+  );
+  const ranked = rankOptimizationFindings(enriched);
+
+  return ranked.map((f) => {
+    const opt = f.optimization!;
+    return {
+      findingId: f.id,
+      relativePath: f.relativePath,
+      line: f.range.start.line,
+      functionName: f.functionName,
+      severity: f.severity,
+      evidenceSource: opt.evidenceSource,
+      evidenceLabel:
+        opt.evidenceSource === 'profiler-confirmed'
+          ? 'Profiler-Confirmed'
+          : 'Static Estimate',
+      priorityScore: opt.priorityScore,
+      ruleId: opt.ruleId,
+      title: opt.title,
+      category: opt.category,
+      rationale: opt.rationale,
+      expectedComplexityDelta: opt.expectedComplexityDelta,
+      behaviorPreservationNotes: opt.behaviorPreservationNotes,
+      edgeCaseWarnings: opt.edgeCaseWarnings,
+      originalSnippet: opt.editPreview?.originalSnippet,
+      suggestedSnippet: opt.editPreview?.suggestedSnippet,
+      staticComplexity: f.staticMetrics?.timeComplexity,
+      measuredSummary: formatMeasuredSummary(f),
+    };
+  });
+}
 
 export interface PreExecutionReport {
   reportType: 'pre-execution';
@@ -39,6 +127,7 @@ export interface PreExecutionReport {
   memoryConcerns: CostFinding[];
   highPriorityFindings: CostFinding[];
   optimizationOpportunities: CostFinding[];
+  optimizationRecommendations: OptimizationRecommendationEntry[];
   parseErrors: Array<{ relativePath: string; error: string }>;
   limitations: string[];
 }
@@ -96,6 +185,7 @@ export function buildPreExecutionReport(options: {
     memoryConcerns: findings.filter((f) => f.category === 'memory-allocation'),
     highPriorityFindings: findings.filter((f) => f.severity === 'critical' || f.severity === 'high'),
     optimizationOpportunities: findings.filter((f) => Boolean(f.suggestedImprovement)),
+    optimizationRecommendations: buildOptimizationRecommendations(findings, scanSummary.rootPath),
     parseErrors: analysisSummary.parseErrors,
     limitations: analysisSummary.limitations,
   };
@@ -135,6 +225,7 @@ export interface PostExecutionReport {
   lowRuntimeImpactFindings: CostFinding[];
   unconfirmedStaticHotspots: CostFinding[];
   notProfiledFindings: CostFinding[];
+  optimizationRecommendations: OptimizationRecommendationEntry[];
   limitations: string[];
 }
 
@@ -199,6 +290,7 @@ export function buildPostExecutionReport(options: {
     lowRuntimeImpactFindings,
     unconfirmedStaticHotspots,
     notProfiledFindings,
+    optimizationRecommendations: buildOptimizationRecommendations(findings, scanSummary.rootPath),
     limitations: profilingSummary.limitations,
   };
 }

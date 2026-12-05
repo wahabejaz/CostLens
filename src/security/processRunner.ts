@@ -140,6 +140,10 @@ export function runProcess(
       });
     });
 
+    child.stdin.on('error', () => {
+      // Ignore EPIPE if child process exits before consuming stdin
+    });
+
     if (options.stdinData !== undefined) {
       child.stdin.write(options.stdinData);
       child.stdin.end();

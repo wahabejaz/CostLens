@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { CostFinding, ProjectScanSummary } from '../core/findings';
+import { rankOptimizationFindings } from '../core/optimizationEngine';
 import { WorkspaceSnapshot, WorkspaceStateStore } from '../utils/workspaceState';
 
 type DashboardItemKind = 'metric' | 'action' | 'group' | 'detail';
@@ -92,12 +93,27 @@ export class DashboardTreeProvider implements vscode.TreeDataProvider<DashboardI
         description: `${snapshot.findings.length}`,
         iconId: 'warning',
       }),
-      new DashboardItem('Optimization Opportunities', 'metric', vscode.TreeItemCollapsibleState.None, {
-        description: snapshot.analysisSummary
-          ? `${snapshot.analysisSummary.optimizationOpportunitiesCount}`
-          : '0',
-        iconId: 'sparkle',
-      }),
+      (() => {
+        const rankedOpts = rankOptimizationFindings(snapshot.findings);
+        const confirmedOpts = rankedOpts.filter(
+          (f) => f.optimization?.evidenceSource === 'profiler-confirmed'
+        ).length;
+        const optDescription =
+          rankedOpts.length > 0
+            ? `${rankedOpts.length} (${confirmedOpts} profiler-confirmed)`
+            : snapshot.analysisSummary
+              ? `${snapshot.analysisSummary.optimizationOpportunitiesCount}`
+              : '0';
+        return new DashboardItem(
+          'Optimization Opportunities',
+          'metric',
+          vscode.TreeItemCollapsibleState.None,
+          {
+            description: optDescription,
+            iconId: 'sparkle',
+          }
+        );
+      })(),
       new DashboardItem('Profiling Status', 'metric', vscode.TreeItemCollapsibleState.None, {
         description: formatProfilingStatus(snapshot),
         iconId: snapshot.profilingStatus === 'error' ? 'error' : 'dashboard',
@@ -170,6 +186,42 @@ export class DashboardTreeProvider implements vscode.TreeDataProvider<DashboardI
       }
     }
 
+    const rankedOpts = rankOptimizationFindings(snapshot.findings);
+    if (rankedOpts.length > 0) {
+      items.push(
+        new DashboardItem('Prioritized Optimizations', 'group', vscode.TreeItemCollapsibleState.Expanded, {
+          description: `${rankedOpts.length}`,
+          iconId: 'wand',
+          children: rankedOpts.slice(0, 10).map((f) => {
+            const opt = f.optimization!;
+            const tag =
+              opt.evidenceSource === 'profiler-confirmed'
+                ? 'Profiler-Confirmed'
+                : 'Static Estimate';
+            const caveats = opt.edgeCaseWarnings.join(' ');
+            return new DashboardItem(opt.title, 'detail', vscode.TreeItemCollapsibleState.None, {
+              description: `[${tag} | P${opt.priorityScore}] ${f.relativePath}:${f.range.start.line}`,
+              tooltip: [
+                `${tag} (Priority ${opt.priorityScore}/100, Category: ${opt.category})`,
+                `Rationale: ${opt.rationale}`,
+                opt.expectedComplexityDelta ? `Expected Delta: ${opt.expectedComplexityDelta}` : '',
+                caveats ? `Caveats: ${caveats}` : '',
+                'Click to open side-by-side optimization diff review.',
+              ]
+                .filter(Boolean)
+                .join('\n'),
+              iconId: opt.evidenceSource === 'profiler-confirmed' ? 'flame' : 'sparkle',
+              command: {
+                command: 'costlens.optimizeFunction',
+                title: 'Optimize This Function',
+                arguments: [f.id],
+              },
+            });
+          }),
+        })
+      );
+    }
+
     items.push(
       new DashboardItem('Actions', 'group', vscode.TreeItemCollapsibleState.Expanded, {
         iconId: 'play',
@@ -207,6 +259,13 @@ export class DashboardTreeProvider implements vscode.TreeDataProvider<DashboardI
             command: {
               command: 'costlens.generatePostReport',
               title: 'Generate Post-Execution Report',
+            },
+          }),
+          new DashboardItem('Optimize Function (Diff Review)', 'action', vscode.TreeItemCollapsibleState.None, {
+            iconId: 'wand',
+            command: {
+              command: 'costlens.optimizeFunction',
+              title: 'Optimize This Function',
             },
           }),
           new DashboardItem('Configure Ignore Patterns', 'action', vscode.TreeItemCollapsibleState.None, {
@@ -346,12 +405,16 @@ export class FindingsTreeItem extends vscode.TreeItem {
       tooltip?: string;
       iconId?: string;
       command?: vscode.Command;
+      contextValue?: string;
     }
   ) {
     super(label, collapsibleState);
     this.description = options?.description;
     this.tooltip = options?.tooltip;
     this.command = options?.command;
+    if (options?.contextValue) {
+      this.contextValue = options.contextValue;
+    }
     if (options?.iconId) {
       this.iconPath = new vscode.ThemeIcon(options.iconId);
     }
@@ -425,7 +488,10 @@ export class FindingsTreeProvider implements vscode.TreeDataProvider<FindingsTre
       {
         title: 'Optimization Opportunities',
         icon: 'sparkle',
-        items: findings.filter((f) => Boolean(f.suggestedImprovement || f.optimization)),
+        items: [
+          ...rankOptimizationFindings(findings),
+          ...findings.filter((f) => !f.optimization && Boolean(f.suggestedImprovement)),
+        ],
       },
     ];
 
@@ -456,14 +522,30 @@ export class FindingsTreeProvider implements vscode.TreeDataProvider<FindingsTre
         }]`
       : '';
     const corrNote = finding.correlation ? `\nCorrelation: ${finding.correlation.status} — ${finding.correlation.explanation}` : '';
+    const opt = finding.optimization;
+    const optTag = opt
+      ? ` [${opt.evidenceSource === 'profiler-confirmed' ? 'Profiler-Confirmed' : 'Static Estimate'} | P${opt.priorityScore}]`
+      : '';
+    const optNote = opt
+      ? [
+          `\nOptimization: ${opt.title} (${opt.category})`,
+          `Rationale: ${opt.rationale}`,
+          opt.behaviorPreservationNotes[0] ? `Behavior: ${opt.behaviorPreservationNotes[0]}` : '',
+          opt.edgeCaseWarnings[0] ? `Caveat: ${opt.edgeCaseWarnings[0]}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n')
+      : '';
+
     return new FindingsTreeItem(
       finding.title,
       vscode.TreeItemCollapsibleState.None,
       [],
       {
-        description: `${location}${complexity}${runtimeTag}`,
-        tooltip: `${finding.explanation}${corrNote}\n\nLocation: ${location}\nTool: ${finding.sourceTool}`,
-        iconId: finding.runtimeMetrics?.confirmedBottleneck ? 'flame' : 'symbol-method',
+        description: `${location}${complexity}${runtimeTag}${optTag}`,
+        tooltip: `${finding.explanation}${corrNote}${optNote}\n\nLocation: ${location}\nTool: ${finding.sourceTool}`,
+        iconId: finding.runtimeMetrics?.confirmedBottleneck ? 'flame' : opt ? 'sparkle' : 'symbol-method',
+        contextValue: opt ? 'costlens.optimizableFinding' : undefined,
         command: {
           command: 'costlens.openFileLocation',
           title: 'Open Source Location',

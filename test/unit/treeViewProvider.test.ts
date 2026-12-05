@@ -6,6 +6,16 @@ import { WorkspaceStateStore } from '../../src/utils/workspaceState';
 const registeredCommands = new Map<string, (...args: unknown[]) => unknown>();
 const registeredTreeViews = new Map<string, unknown>();
 const diagnosticsByUri = new Map<string, unknown[]>();
+const executedCommands: Array<{ command: string; args: unknown[] }> = [];
+let mockOpenDocs: Array<{
+  uri: { fsPath: string };
+  lineCount: number;
+  getText: () => string;
+  lineAt: (idx: number) => { text: string };
+  save: () => Promise<boolean>;
+}> = [];
+let nextInfoResponse: string | undefined;
+let applyEditCalls: unknown[] = [];
 
 const vscodeMock = {
   TreeItem: class {
@@ -39,14 +49,21 @@ const vscodeMock = {
         l(data);
       }
     }
+    dispose() {
+      this.listeners = [];
+    }
   },
   ProgressLocation: { Notification: 15 },
   DiagnosticSeverity: { Error: 0, Warning: 1, Information: 2, Hint: 3 },
   OverviewRulerLane: { Right: 4 },
-  CodeActionKind: { QuickFix: { value: 'quickfix' } },
+  CodeActionKind: {
+    QuickFix: { value: 'quickfix' },
+    RefactorRewrite: { value: 'refactor.rewrite' },
+  },
   CodeAction: class {
     command?: unknown;
     diagnostics?: unknown[];
+    isPreferred?: boolean;
     constructor(public readonly title: string, public readonly kind?: unknown) {}
   },
   CodeLens: class {
@@ -87,7 +104,14 @@ const vscodeMock = {
   },
   TextEditorRevealType: { InCenter: 2 },
   Uri: {
-    file: (fsPath: string) => ({ fsPath }),
+    file: (fsPath: string) => ({ fsPath, toString: () => `file://${fsPath}` }),
+    parse: (raw: string) => ({ fsPath: raw, toString: () => raw }),
+  },
+  WorkspaceEdit: class {
+    public readonly replacements: Array<{ uri: unknown; range: unknown; text: string }> = [];
+    replace(uri: unknown, range: unknown, text: string) {
+      this.replacements.push({ uri, range, text });
+    }
   },
   languages: {
     createDiagnosticCollection: () => ({
@@ -101,13 +125,29 @@ const vscodeMock = {
   },
   workspace: {
     workspaceFolders: [{ name: 'SampleWorkspace', uri: { fsPath: '/sample' } }],
+    get textDocuments() {
+      return mockOpenDocs;
+    },
     getConfiguration: () => ({
       get: (_key: string, defaultValue: unknown) => defaultValue,
     }),
     onDidOpenTextDocument: () => ({ dispose: () => {} }),
+    registerTextDocumentContentProvider: () => ({ dispose: () => {} }),
+    openTextDocument: async (uri: { fsPath: string }) => {
+      const found = mockOpenDocs.find((d) => d.uri.fsPath === uri.fsPath);
+      if (found) {
+        return found;
+      }
+      throw new Error(`Document not mocked: ${uri.fsPath}`);
+    },
+    applyEdit: async (edit: unknown) => {
+      applyEditCalls.push(edit);
+      return true;
+    },
   },
   window: {
     visibleTextEditors: [] as unknown[],
+    activeTextEditor: undefined as unknown,
     createOutputChannel: () => ({
       appendLine: () => {},
       dispose: () => {},
@@ -119,15 +159,19 @@ const vscodeMock = {
     createTextEditorDecorationType: () => ({ dispose: () => {} }),
     onDidChangeActiveTextEditor: () => ({ dispose: () => {} }),
     showWarningMessage: () => Promise.resolve(undefined),
-    showInformationMessage: () => Promise.resolve(undefined),
+    showInformationMessage: () => Promise.resolve(nextInfoResponse),
     showErrorMessage: () => Promise.resolve(undefined),
+    showQuickPick: () => Promise.resolve(undefined),
   },
   commands: {
     registerCommand: (id: string, cb: (...args: unknown[]) => unknown) => {
       registeredCommands.set(id, cb);
       return { dispose: () => {} };
     },
-    executeCommand: () => Promise.resolve(undefined),
+    executeCommand: (command: string, ...args: unknown[]) => {
+      executedCommands.push({ command, args });
+      return Promise.resolve(undefined);
+    },
   },
 };
 
@@ -140,6 +184,11 @@ const originalLoad = (Module as unknown as { _load: (...args: unknown[]) => unkn
     return originalLoad.call(this, request, parent, isMain);
   };
 
+import {
+  CostLensCandidateContentProvider,
+  runOptimizeFunctionCommand,
+} from '../../src/commands/optimizeCode';
+import { generateOptimizationSuggestions } from '../../src/core/optimizationEngine';
 import { activate } from '../../src/extension';
 import { CostLensCodeActionProvider } from '../../src/providers/codeActionProvider';
 import { CostLensCodeLensProvider } from '../../src/providers/codeLensProvider';
@@ -294,6 +343,7 @@ describe('VS Code Providers & Extension Activation', () => {
     assert.ok(registeredCommands.has('costlens.generatePreReport'));
     assert.ok(registeredCommands.has('costlens.profileProject'));
     assert.ok(registeredCommands.has('costlens.generatePostReport'));
+    assert.ok(registeredCommands.has('costlens.optimizeFunction'));
     assert.ok(registeredCommands.has('costlens.refreshDashboard'));
     assert.ok(registeredCommands.has('costlens.clearResults'));
     assert.ok(registeredCommands.has('costlens.openSettings'));
@@ -454,6 +504,158 @@ describe('VS Code Providers & Extension Activation', () => {
     assert.strictEqual(actions.length, 3);
     assert.ok(actions.some((a) => a.title.includes('Post-Execution Cost Report')));
 
+    diagProvider.dispose();
+  });
+
+  it('surfaces Phase 4 optimizations in Dashboard, CodeLens, CodeActions, Hover, and safe Accept/Reject diff workflow', async () => {
+    const store = new WorkspaceStateStore();
+    const dashboard = new DashboardTreeProvider(store);
+    const findingsProvider = new FindingsTreeProvider(store);
+    const lensProvider = new CostLensCodeLensProvider(store);
+    const hoverProvider = new CostLensHoverProvider(store);
+    const actionProvider = new CostLensCodeActionProvider(store);
+    const diagProvider = new CostLensDiagnosticsProvider(store);
+
+    const filePath = require('path').resolve('/sample/opt_demo.py');
+    const sourceText = [
+      'def sum_squares(n):',
+      '    return sum([i * i for i in range(n)])',
+    ].join('\n');
+
+    const baseFinding: CostFinding = {
+      id: 'opt-1',
+      language: 'python',
+      filePath,
+      relativePath: 'opt_demo.py',
+      functionName: 'sum_squares',
+      range: { start: { line: 2, column: 12 }, end: { line: 2, column: 41 } },
+      category: 'memory-allocation',
+      severity: 'low',
+      sourceTool: 'python-ast',
+      title: 'Unnecessary list allocation inside `sum([...])`',
+      explanation: 'Allocates intermediate list.',
+      rationale: 'O(n) extra memory.',
+      suggestedImprovement: 'Use generator expression.',
+      staticMetrics: {
+        isEstimate: true,
+        timeComplexity: 'O(n)',
+        spaceComplexity: 'O(n) -> O(1)',
+        confidence: 'high',
+        confidenceReason: 'Direct AST match',
+      },
+    };
+
+    const [enriched] = generateOptimizationSuggestions([baseFinding], {
+      sourceByFile: new Map([[filePath, sourceText]]),
+    });
+
+    store.setAnalysisResult(
+      {
+        analyzedAt: '2026-12-05T00:00:00.000Z',
+        durationMs: 10,
+        filesAnalyzed: 1,
+        functionsAnalyzed: 1,
+        classesFound: 0,
+        complexityDistribution: { 'O(n) / Linear': 1 },
+        highPriorityCount: 0,
+        cpuConcernsCount: 0,
+        memoryConcernsCount: 1,
+        optimizationOpportunitiesCount: 1,
+        functions: [
+          {
+            language: 'python',
+            filePath,
+            relativePath: 'opt_demo.py',
+            name: 'sum_squares',
+            qualifiedName: 'sum_squares',
+            range: { start: { line: 1, column: 1 }, end: { line: 2, column: 42 } },
+            loopCount: 0,
+            maxLoopDepth: 0,
+            conditionalCount: 0,
+            callCount: 1,
+            isRecursive: false,
+            estimatedTimeComplexity: 'O(n)',
+            estimatedSpaceComplexity: 'O(n)',
+            confidence: 'high',
+            confidenceReason: 'Direct AST match',
+          },
+        ],
+        parseErrors: [],
+        limitations: [],
+      },
+      [enriched]
+    );
+
+    const dashItems = dashboard.getChildren();
+    const prioGroup = dashItems.find((i) => i.label === 'Prioritized Optimizations');
+    assert.ok(prioGroup);
+    assert.strictEqual(prioGroup.children?.length, 1);
+
+    const optGroup = findingsProvider.getChildren().find((g) => g.label === 'Optimization Opportunities');
+    assert.ok(optGroup);
+    assert.strictEqual(optGroup.children[0].contextValue, 'costlens.optimizableFinding');
+
+    const mockDoc = { uri: { fsPath: filePath } } as unknown as Parameters<typeof lensProvider.provideCodeLenses>[0];
+    const lenses = lensProvider.provideCodeLenses(mockDoc);
+    assert.strictEqual(lenses.length, 2);
+    assert.ok((lenses[1].command?.title ?? '').includes('Optimize This Function'));
+    assert.strictEqual(lenses[1].command?.command, 'costlens.optimizeFunction');
+
+    const hover = hoverProvider.provideHover(mockDoc, new vscodeMock.Position(1, 15) as never);
+    assert.ok(hover);
+    const hoverMd = (hover.contents as unknown as { value: string }).value;
+    assert.ok(hoverMd.includes('Optimization Recommendation'));
+    assert.ok(hoverMd.includes('Behavior Preservation'));
+    assert.ok(hoverMd.includes('Caveats & Edge Cases'));
+
+    const diags = diagnosticsByUri.get(filePath) as unknown[];
+    const actions = actionProvider.provideCodeActions(
+      mockDoc,
+      new vscodeMock.Range(new vscodeMock.Position(1, 11), new vscodeMock.Position(1, 20)) as never,
+      { diagnostics: diags as never } as never
+    );
+    assert.ok(actions.some((a) => a.kind === vscodeMock.CodeActionKind.QuickFix && a.title.includes('Optimize This Function')));
+    assert.ok(actions.some((a) => a.kind === vscodeMock.CodeActionKind.RefactorRewrite && a.title.includes('Review Optimization Diff')));
+
+    // Safe Reject workflow: opens vscode.diff and leaves files untouched
+    const lines = sourceText.split('\n');
+    let savedCount = 0;
+    mockOpenDocs = [
+      {
+        uri: { fsPath: filePath },
+        lineCount: lines.length,
+        getText: () => sourceText,
+        lineAt: (idx: number) => ({ text: lines[idx] ?? '' }),
+        save: async () => {
+          savedCount++;
+          return true;
+        },
+      },
+    ];
+    const candidateProvider = new CostLensCandidateContentProvider();
+    const silentLogger = { info: () => {}, warn: () => {}, error: () => {} };
+
+    executedCommands.length = 0;
+    applyEditCalls = [];
+    nextInfoResponse = 'Reject';
+    const rejectedOk = await runOptimizeFunctionCommand(store, silentLogger, candidateProvider, 'opt-1');
+    assert.strictEqual(rejectedOk, false);
+    assert.ok(executedCommands.some((c) => c.command === 'vscode.diff'));
+    assert.strictEqual(applyEditCalls.length, 0);
+    assert.strictEqual(savedCount, 0);
+
+    // Explicit Accept & Apply workflow: opens vscode.diff then applies WorkspaceEdit and saves
+    executedCommands.length = 0;
+    applyEditCalls = [];
+    nextInfoResponse = 'Accept & Apply';
+    const acceptedOk = await runOptimizeFunctionCommand(store, silentLogger, candidateProvider, 'opt-1');
+    assert.strictEqual(acceptedOk, true);
+    assert.ok(executedCommands.some((c) => c.command === 'vscode.diff'));
+    assert.strictEqual(applyEditCalls.length, 1);
+    assert.strictEqual(savedCount, 1);
+
+    mockOpenDocs = [];
+    candidateProvider.dispose();
     diagProvider.dispose();
   });
 });
