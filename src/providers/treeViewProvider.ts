@@ -82,15 +82,40 @@ export class DashboardTreeProvider implements vscode.TreeDataProvider<DashboardI
         description: summary ? summary.totalLinesOfCode.toLocaleString() : '0',
         iconId: 'list-ordered',
       }),
+      new DashboardItem('Functions Analyzed', 'metric', vscode.TreeItemCollapsibleState.None, {
+        description: snapshot.analysisSummary
+          ? `${snapshot.analysisSummary.functionsAnalyzed} (${snapshot.analysisStatus})`
+          : formatAnalysisStatus(snapshot.analysisStatus),
+        iconId: 'symbol-function',
+      }),
       new DashboardItem('Findings', 'metric', vscode.TreeItemCollapsibleState.None, {
         description: `${snapshot.findings.length}`,
         iconId: 'warning',
+      }),
+      new DashboardItem('Optimization Opportunities', 'metric', vscode.TreeItemCollapsibleState.None, {
+        description: snapshot.analysisSummary
+          ? `${snapshot.analysisSummary.optimizationOpportunitiesCount}`
+          : '0',
+        iconId: 'sparkle',
       }),
       new DashboardItem('Profiling Status', 'metric', vscode.TreeItemCollapsibleState.None, {
         description: formatProfilingStatus(snapshot.profilingStatus),
         iconId: 'dashboard',
       }),
     ];
+
+    if (snapshot.pythonToolchain) {
+      const tc = snapshot.pythonToolchain;
+      items.push(
+        new DashboardItem('Python Toolchain', 'metric', vscode.TreeItemCollapsibleState.None, {
+          description: tc.python
+            ? `Python ${tc.python.version} | Radon: ${tc.radon.available ? `v${tc.radon.version}` : 'missing'}`
+            : 'Python not found',
+          tooltip: tc.radon.installHint ? `Install Radon: ${tc.radon.installHint}` : undefined,
+          iconId: tc.radon.available ? 'check' : 'info',
+        })
+      );
+    }
 
     if (summary) {
       items.push(buildConfigsGroup(summary));
@@ -121,6 +146,20 @@ export class DashboardTreeProvider implements vscode.TreeDataProvider<DashboardI
             command: {
               command: 'costlens.scanProject',
               title: 'Scan Entire Project',
+            },
+          }),
+          new DashboardItem('Analyze Code', 'action', vscode.TreeItemCollapsibleState.None, {
+            iconId: 'beaker',
+            command: {
+              command: 'costlens.analyzeProject',
+              title: 'Analyze Code',
+            },
+          }),
+          new DashboardItem('Generate Pre-Execution Report', 'action', vscode.TreeItemCollapsibleState.None, {
+            iconId: 'file-text',
+            command: {
+              command: 'costlens.generatePreReport',
+              title: 'Generate Pre-Execution Report',
             },
           }),
           new DashboardItem('Configure Ignore Patterns', 'action', vscode.TreeItemCollapsibleState.None, {
@@ -212,6 +251,19 @@ function formatScanStatus(snapshot: WorkspaceSnapshot): string {
   }
 }
 
+function formatAnalysisStatus(status: WorkspaceSnapshot['analysisStatus']): string {
+  switch (status) {
+    case 'idle':
+      return 'Not analyzed';
+    case 'analyzing':
+      return 'Analyzing...';
+    case 'ready':
+      return 'Completed';
+    case 'error':
+      return 'Error';
+  }
+}
+
 function formatProfilingStatus(status: WorkspaceSnapshot['profilingStatus']): string {
   switch (status) {
     case 'not_run':
@@ -272,10 +324,12 @@ export class FindingsTreeProvider implements vscode.TreeDataProvider<FindingsTre
     const findings = snapshot.findings;
 
     if (findings.length === 0) {
-      const hint =
-        snapshot.scanStatus === 'ready'
-          ? 'Project scanned. Static cost analyzer will populate findings in Phase 2.'
-          : 'Run "CostLens: Scan Entire Project" to inspect your project.';
+      let hint = 'Run "CostLens: Scan Entire Project" or "CostLens: Analyze Code" to inspect your project.';
+      if (snapshot.analysisStatus === 'ready') {
+        hint = 'Static analysis completed with 0 cost findings.';
+      } else if (snapshot.scanStatus === 'ready') {
+        hint = 'Project scanned. Click "Analyze Code" to run static cost analysis.';
+      }
       return [
         new FindingsTreeItem(hint, vscode.TreeItemCollapsibleState.None, [], {
           iconId: 'info',

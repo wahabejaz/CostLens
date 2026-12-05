@@ -1,14 +1,19 @@
 import { EventEmitter } from 'events';
-import { CostFinding, ProjectScanSummary } from '../core/findings';
+import { CostFinding, ProjectScanSummary, StaticAnalysisSummary } from '../core/findings';
+import { PythonToolchainStatus } from '../integrations/toolManager';
 
 export type ScanStatus = 'idle' | 'scanning' | 'ready' | 'cancelled' | 'error';
+export type AnalysisStatus = 'idle' | 'analyzing' | 'ready' | 'error';
 export type ProfilingStatus = 'not_run' | 'running' | 'completed' | 'error';
 
 export interface WorkspaceSnapshot {
   scanStatus: ScanStatus;
+  analysisStatus: AnalysisStatus;
   profilingStatus: ProfilingStatus;
   lastError?: string;
   scanSummary?: ProjectScanSummary;
+  analysisSummary?: StaticAnalysisSummary;
+  pythonToolchain?: PythonToolchainStatus;
   findings: CostFinding[];
 }
 
@@ -18,6 +23,7 @@ export interface WorkspaceSnapshot {
 export class WorkspaceStateStore extends EventEmitter {
   private state: WorkspaceSnapshot = {
     scanStatus: 'idle',
+    analysisStatus: 'idle',
     profilingStatus: 'not_run',
     findings: [],
   };
@@ -54,6 +60,40 @@ export class WorkspaceStateStore extends EventEmitter {
     this.emit('change', this.state);
   }
 
+  public setAnalyzing(): void {
+    this.state = {
+      ...this.state,
+      analysisStatus: 'analyzing',
+      lastError: undefined,
+    };
+    this.emit('change', this.state);
+  }
+
+  public setAnalysisResult(
+    analysisSummary: StaticAnalysisSummary,
+    findings: CostFinding[],
+    pythonToolchain?: PythonToolchainStatus
+  ): void {
+    this.state = {
+      ...this.state,
+      analysisStatus: 'ready',
+      lastError: undefined,
+      analysisSummary,
+      findings,
+      pythonToolchain: pythonToolchain ?? this.state.pythonToolchain,
+    };
+    this.emit('change', this.state);
+  }
+
+  public setAnalysisError(message: string): void {
+    this.state = {
+      ...this.state,
+      analysisStatus: 'error',
+      lastError: message,
+    };
+    this.emit('change', this.state);
+  }
+
   public setFindings(findings: CostFinding[]): void {
     this.state = {
       ...this.state,
@@ -65,9 +105,12 @@ export class WorkspaceStateStore extends EventEmitter {
   public clear(): void {
     this.state = {
       scanStatus: 'idle',
+      analysisStatus: 'idle',
       profilingStatus: 'not_run',
       findings: [],
       scanSummary: undefined,
+      analysisSummary: undefined,
+      pythonToolchain: undefined,
       lastError: undefined,
     };
     this.emit('change', this.state);

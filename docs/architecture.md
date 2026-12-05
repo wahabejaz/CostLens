@@ -5,27 +5,30 @@
 CostLens is a VS Code extension for Python and C++ that combines project-wide discovery, static complexity/pattern estimation, runtime profiling, deterministic optimization candidate generation, and controlled benchmarking.
 
 Its central design rule is **separation of concerns**:
-1. **Extension UI & Providers** (`src/extension.ts`, `src/providers/`, `src/commands/`) handle VS Code presentation and user interaction only.
+1. **Extension UI & Providers** (`src/extension.ts`, `src/providers/`, `src/commands/`) handle VS Code presentation (TreeView, Diagnostics, CodeLens, Hover, Code Actions, Decorations, Webview reports) and user commands.
 2. **Project Scanner** (`src/scanner/`) discovers files, languages, configs, and dependencies non-destructively.
-3. **Tool Integrations** (`src/integrations/`) isolate language-specific external tools (Python AST/Radon/Scalene in `python/`, Clang/clang-tidy/Callgrind/Google Benchmark in `cpp/`).
-4. **Core Intelligence** (`src/core/`) normalizes tool outputs into a Unified Internal Representation (`CostFinding`) and performs cost modeling, static/runtime correlation, and optimization selection.
-5. **Benchmarking & Reporting** (`src/benchmarking/`, `src/reporting/`) verify equivalence, measure performance deltas, and generate Reports A, B, and C.
+3. **Tool Integrations** (`src/integrations/`) isolate language-specific external tools:
+   - `toolManager.ts` probes Python interpreters (`.venv`, `costlens.pythonPath`, system Python) and optional libraries (`radon`), providing actionable install guidance when missing.
+   - `src/integrations/python/pythonStaticAnalyzer.ts` bridges to `python/ast_analyzer.py` and `python/radon_adapter.py` via stdin/stdout JSON.
+   - `src/integrations/cpp/` (Phase 6) will house Clang/clang-tidy/Callgrind/Google Benchmark adapters.
+4. **Core Intelligence** (`src/core/`) normalizes tool outputs into the Unified Internal Representation (`CostFinding`) in `findings.ts` and performs cost modeling (`costModel.ts`), static/runtime correlation (Phase 3), and optimization selection (Phase 4).
+5. **Benchmarking & Reporting** (`src/benchmarking/`, `src/reporting/`) generate Report A (Pre-Execution), Report B (Post-Execution), and Report C (Optimization Comparison) with safe HTML escaping.
 6. **Security & Process Isolation** (`src/security/`) prevent path traversal and shell command injection and enforce execution timeouts.
 
 ## Unified Internal Representation (`src/core/findings.ts`)
 
 Both Python and C++ adapters normalize findings into `CostFinding`, keeping:
-- **`staticMetrics` (`isEstimate: true`):** symbolic complexity, loop nesting depth, cyclomatic complexity, Halstead metrics, and confidence reason.
+- **`staticMetrics` (`isEstimate: true`):** symbolic complexity, loop nesting depth, cyclomatic complexity (explicitly labeled as a control-flow metric rather than execution cost), Halstead metrics, and confidence reason.
 - **`runtimeMetrics`:** profiler-measured execution time, CPU%, memory consumption, call counts, and full environment metadata (`os`, tool version, input description, limitations).
 - **`correlation`:** explicit link explaining whether static hotspots were confirmed at runtime.
 - **`optimization`:** candidate code stored outside user source files, assumptions, correctness verification status, and benchmark comparison metrics.
 
 ## Security Boundaries
 
-- Arbitrary user code is never evaluated or imported inside the VS Code Node.js extension host.
-- External analyzers and profilers run via `runProcess()` (`child_process.spawn` with `shell: false`), strict timeouts, `AbortSignal` cancellation, and bounded stdout/stderr buffers.
-- Path validation (`isPathInsideRoot`, `resolveSafePath`) verifies candidate paths and symlink targets remain inside the workspace root.
-- Original user files are never modified during scanning, profiling, optimization generation, or benchmarking; edits apply only upon explicit user acceptance.
+- Arbitrary user code is never evaluated, imported, or executed inside the VS Code Node.js extension host.
+- External analyzers run via `runProcess()` (`child_process.spawn` with `shell: false`), strict timeouts, `AbortSignal` cancellation, and bounded stdout/stderr buffers.
+- Path validation (`isPathInsideRoot`, `resolveSafePath`) verifies file paths and symlink targets remain inside the workspace root.
+- Original user files are never modified during scanning, static analysis, profiling, optimization generation, or benchmarking; edits apply only upon explicit user acceptance.
 
 ## Development Workflow & Branching
 
