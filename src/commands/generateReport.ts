@@ -1,9 +1,10 @@
 import * as vscode from 'vscode';
-import { showPreExecutionReportWebview } from '../providers/reportWebview';
-import { buildPreExecutionReport } from '../reporting/reportBuilder';
+import { showPostExecutionReportWebview, showPreExecutionReportWebview } from '../providers/reportWebview';
+import { buildPostExecutionReport, buildPreExecutionReport } from '../reporting/reportBuilder';
 import { Logger } from '../utils/logger';
 import { WorkspaceStateStore } from '../utils/workspaceState';
 import { runAnalyzeProjectCommand } from './analyzeProject';
+import { runProfileProjectCommand } from './profileProject';
 
 export async function runGeneratePreExecutionReportCommand(
   store: WorkspaceStateStore,
@@ -34,4 +35,34 @@ export async function runGeneratePreExecutionReportCommand(
 
   logger.info('Opened Pre-Execution Cost Report.');
   showPreExecutionReportWebview(report);
+}
+
+export async function runGeneratePostExecutionReportCommand(
+  store: WorkspaceStateStore,
+  logger: Logger,
+  extensionPath: string
+): Promise<void> {
+  if (!store.getSnapshot().profilingSummary) {
+    const ok = await runProfileProjectCommand(store, logger, extensionPath);
+    if (!ok) {
+      return;
+    }
+  }
+
+  const snapshot = store.getSnapshot();
+  if (!snapshot.scanSummary || !snapshot.profilingSummary) {
+    vscode.window.showWarningMessage(
+      'CostLens: Profile a project before generating the Post-Execution Report.'
+    );
+    return;
+  }
+
+  const report = buildPostExecutionReport({
+    scanSummary: snapshot.scanSummary,
+    profilingSummary: snapshot.profilingSummary,
+    findings: snapshot.findings,
+  });
+
+  logger.info('Opened Post-Execution Cost Report.');
+  showPostExecutionReportWebview(report);
 }

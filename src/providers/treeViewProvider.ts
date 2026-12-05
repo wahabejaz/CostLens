@@ -99,21 +99,52 @@ export class DashboardTreeProvider implements vscode.TreeDataProvider<DashboardI
         iconId: 'sparkle',
       }),
       new DashboardItem('Profiling Status', 'metric', vscode.TreeItemCollapsibleState.None, {
-        description: formatProfilingStatus(snapshot.profilingStatus),
-        iconId: 'dashboard',
+        description: formatProfilingStatus(snapshot),
+        iconId: snapshot.profilingStatus === 'error' ? 'error' : 'dashboard',
+        tooltip: snapshot.profilingSummary
+          ? `Profiler: ${snapshot.profilingSummary.environment.profilerTool} | Entry: ${snapshot.profilingSummary.entryRelativePath}`
+          : snapshot.lastError,
       }),
     ];
 
+    if (snapshot.profilingSummary) {
+      const ps = snapshot.profilingSummary;
+      items.push(
+        new DashboardItem('Measured Run Time', 'metric', vscode.TreeItemCollapsibleState.None, {
+          description: `${ps.totalRunTimeMs.toFixed(2)} ms (${ps.environment.profilerTool})`,
+          iconId: 'watch',
+        }),
+        new DashboardItem('Confirmed Bottlenecks', 'metric', vscode.TreeItemCollapsibleState.None, {
+          description: `${ps.confirmedBottlenecksCount} (${ps.runtimeOnlyCount} runtime-only)`,
+          iconId: 'flame',
+        })
+      );
+      if (ps.peakMemoryBytes !== undefined) {
+        items.push(
+          new DashboardItem('Peak Measured Memory', 'metric', vscode.TreeItemCollapsibleState.None, {
+            description: formatBytesShort(ps.peakMemoryBytes),
+            iconId: 'database',
+          })
+        );
+      }
+    }
+
     if (snapshot.pythonToolchain) {
       const tc = snapshot.pythonToolchain;
+      const scaleneLabel = tc.scalene.available
+        ? `v${tc.scalene.version}`
+        : 'fallback (cProfile+tracemalloc)';
       items.push(
         new DashboardItem('Python Toolchain', 'metric', vscode.TreeItemCollapsibleState.None, {
           description: tc.python
-            ? `Python ${tc.python.version} | Radon: ${tc.radon.available ? `v${tc.radon.version}` : 'missing'}`
+            ? `Python ${tc.python.version} | Radon: ${tc.radon.available ? `v${tc.radon.version}` : 'missing'} | Scalene: ${scaleneLabel}`
             : 'Python not found',
-          tooltip: tc.radon.installHint
-            ? `Install Radon: ${tc.radon.installHint}`
-            : tc.radon.reason,
+          tooltip: [
+            tc.radon.installHint ? `Install Radon: ${tc.radon.installHint}` : tc.radon.reason,
+            tc.scalene.installHint ? `Install Scalene: ${tc.scalene.installHint}` : tc.scalene.reason,
+          ]
+            .filter(Boolean)
+            .join('\n'),
           iconId: tc.radon.available ? 'check' : 'info',
         })
       );
@@ -162,6 +193,20 @@ export class DashboardTreeProvider implements vscode.TreeDataProvider<DashboardI
             command: {
               command: 'costlens.generatePreReport',
               title: 'Generate Pre-Execution Report',
+            },
+          }),
+          new DashboardItem('Profile Runtime Cost', 'action', vscode.TreeItemCollapsibleState.None, {
+            iconId: 'flame',
+            command: {
+              command: 'costlens.profileProject',
+              title: 'Profile Runtime Cost',
+            },
+          }),
+          new DashboardItem('Generate Post-Execution Report', 'action', vscode.TreeItemCollapsibleState.None, {
+            iconId: 'graph',
+            command: {
+              command: 'costlens.generatePostReport',
+              title: 'Generate Post-Execution Report',
             },
           }),
           new DashboardItem('Configure Ignore Patterns', 'action', vscode.TreeItemCollapsibleState.None, {
@@ -266,14 +311,26 @@ function formatAnalysisStatus(status: WorkspaceSnapshot['analysisStatus']): stri
   }
 }
 
-function formatProfilingStatus(status: WorkspaceSnapshot['profilingStatus']): string {
-  switch (status) {
+function formatBytesShort(bytes: number): string {
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+  }
+  if (bytes >= 1024) {
+    return `${(bytes / 1024).toFixed(1)} KiB`;
+  }
+  return `${bytes} B`;
+}
+
+function formatProfilingStatus(snapshot: WorkspaceSnapshot): string {
+  switch (snapshot.profilingStatus) {
     case 'not_run':
-      return 'Not run (Phase 3)';
+      return 'Not run';
     case 'running':
       return 'Running...';
     case 'completed':
-      return 'Completed';
+      return snapshot.profilingSummary
+        ? `Completed (${snapshot.profilingSummary.totalRunTimeMs.toFixed(1)} ms)`
+        : 'Completed';
     case 'error':
       return 'Error';
   }
@@ -341,6 +398,11 @@ export class FindingsTreeProvider implements vscode.TreeDataProvider<FindingsTre
 
     const groups: Array<{ title: string; icon: string; items: CostFinding[] }> = [
       {
+        title: 'Runtime-Confirmed Bottlenecks',
+        icon: 'flame',
+        items: findings.filter((f) => f.runtimeMetrics?.confirmedBottleneck === true),
+      },
+      {
         title: 'Critical & High Priority',
         icon: 'error',
         items: findings.filter((f) => f.severity === 'critical' || f.severity === 'high'),
@@ -356,9 +418,9 @@ export class FindingsTreeProvider implements vscode.TreeDataProvider<FindingsTre
         items: findings.filter((f) => f.severity === 'low'),
       },
       {
-        title: 'Runtime-Confirmed Bottlenecks',
-        icon: 'flame',
-        items: findings.filter((f) => f.runtimeMetrics?.confirmedBottleneck === true),
+        title: 'Low Runtime Impact (Profiled)',
+        icon: 'pass',
+        items: findings.filter((f) => f.correlation?.status === 'low-runtime-impact'),
       },
       {
         title: 'Optimization Opportunities',
@@ -386,15 +448,21 @@ export class FindingsTreeProvider implements vscode.TreeDataProvider<FindingsTre
   private toFindingItem(finding: CostFinding): FindingsTreeItem {
     const location = `${finding.relativePath}:${finding.range.start.line}`;
     const complexity = finding.staticMetrics?.timeComplexity
-      ? ` [${finding.staticMetrics.timeComplexity}]`
+      ? ` [Est. ${finding.staticMetrics.timeComplexity}]`
       : '';
+    const runtimeTag = finding.runtimeMetrics
+      ? ` [Measured: ${finding.runtimeMetrics.totalTimeMs?.toFixed(1) ?? '?'} ms, ${finding.runtimeMetrics.cpuPercent ?? '?'}% CPU${
+          finding.runtimeMetrics.confirmedBottleneck ? ', Confirmed' : ''
+        }]`
+      : '';
+    const corrNote = finding.correlation ? `\nCorrelation: ${finding.correlation.status} — ${finding.correlation.explanation}` : '';
     return new FindingsTreeItem(
       finding.title,
       vscode.TreeItemCollapsibleState.None,
       [],
       {
-        description: `${location}${complexity}`,
-        tooltip: `${finding.explanation}\n\nLocation: ${location}\nTool: ${finding.sourceTool}`,
+        description: `${location}${complexity}${runtimeTag}`,
+        tooltip: `${finding.explanation}${corrNote}\n\nLocation: ${location}\nTool: ${finding.sourceTool}`,
         iconId: finding.runtimeMetrics?.confirmedBottleneck ? 'flame' : 'symbol-method',
         command: {
           command: 'costlens.openFileLocation',

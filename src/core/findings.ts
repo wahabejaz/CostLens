@@ -223,3 +223,37 @@ export interface StaticAnalysisSummary {
   parseErrors: Array<{ relativePath: string; error: string }>;
   limitations: string[];
 }
+
+export interface ProfiledFunctionSummary {
+  language: SupportedLanguage;
+  filePath: string;
+  relativePath: string;
+  name: string;
+  qualifiedName: string;
+  range: SourceRange;
+  selfTimeMs: number;
+  totalTimeMs: number;
+  cpuPercent: number;
+  pythonCpuPercent?: number;
+  cCpuPercent?: number;
+  peakMemoryBytes?: number;
+  allocatedBytes?: number;
+  callCount?: number;
+  confirmedBottleneck: boolean;
+  sourceProfiler: string;
+}
+
+export interface RuntimeProfilingSummary {
+  profiledAt: string;
+  durationMs: number;
+  entryFile: string;
+  entryRelativePath: string;
+  profilerMode: 'auto' | 'scalene' | 'builtin';
+  totalRunTimeMs: number;
+  peakMemoryBytes?: number;
+  confirmedBottlenecksCount: number;
+  runtimeOnlyCount: number;
+  functions: ProfiledFunctionSummary[];
+  environment: RuntimeEnvironment;
+  limitations: string[];
+}

@@ -42,14 +42,26 @@ export class CostLensDiagnosticsProvider implements vscode.Disposable {
     for (const finding of findings) {
       const normalizedFile = path.resolve(finding.filePath);
       const isConfirmed = finding.runtimeMetrics?.confirmedBottleneck === true;
-      const prefix = isConfirmed ? '[Profiler Confirmed]' : '[Static Estimate]';
+      let prefix = '[Static Estimate]';
+      if (isConfirmed) {
+        prefix = '[Profiler Confirmed]';
+      } else if (finding.correlation?.status === 'low-runtime-impact') {
+        prefix = '[Static Estimate — Low Runtime Impact]';
+      } else if (finding.correlation?.status === 'unconfirmed-hotspot') {
+        prefix = '[Static Estimate — Not Executed]';
+      }
+
       const complexity = finding.staticMetrics?.timeComplexity
-        ? ` (${finding.staticMetrics.timeComplexity})`
+        ? ` (Est. ${finding.staticMetrics.timeComplexity})`
         : '';
+      const runtimeInfo =
+        finding.runtimeMetrics?.totalTimeMs !== undefined
+          ? ` [Measured: ${finding.runtimeMetrics.totalTimeMs.toFixed(1)} ms, ${finding.runtimeMetrics.cpuPercent ?? 0}% CPU]`
+          : '';
 
       const diag = new vscode.Diagnostic(
         toVsCodeRange(finding),
-        `${prefix} ${finding.title}${complexity} — ${finding.explanation}`,
+        `${prefix} ${finding.title}${complexity}${runtimeInfo} — ${finding.explanation}`,
         mapSeverity(finding)
       );
       diag.source = isConfirmed

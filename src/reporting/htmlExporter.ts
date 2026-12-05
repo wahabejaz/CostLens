@@ -1,5 +1,5 @@
 import { CostFinding } from '../core/findings';
-import { PreExecutionReport } from './reportBuilder';
+import { PostExecutionReport, PreExecutionReport } from './reportBuilder';
 
 export function escapeHtml(value: string): string {
   return value
@@ -179,6 +179,228 @@ export function renderPreExecutionReportHtml(
 
   <section class="card">
     <h2>Analysis Limitations &amp; Confidence Notes</h2>
+    <ul>${limitationsHtml}</ul>
+  </section>
+
+  ${
+    options?.includeExportButton
+      ? `<script>
+          const vscode = acquireVsCodeApi();
+          document.getElementById('exportHtmlBtn')?.addEventListener('click', () => {
+            vscode.postMessage({ command: 'exportHtml' });
+          });
+        </script>`
+      : ''
+  }
+</body>
+</html>`;
+}
+
+function formatBytesForHtml(bytes?: number): string {
+  if (bytes === undefined || bytes === null) {
+    return 'N/A';
+  }
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+  }
+  if (bytes >= 1024) {
+    return `${(bytes / 1024).toFixed(1)} KiB`;
+  }
+  return `${bytes} B`;
+}
+
+function formatMsForHtml(ms?: number): string {
+  if (ms === undefined || ms === null) {
+    return 'N/A';
+  }
+  return ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${ms.toFixed(2)} ms`;
+}
+
+function renderCorrelatedRows(findings: CostFinding[]): string {
+  if (findings.length === 0) {
+    return '<tr><td colspan="6" class="muted">None in this category.</td></tr>';
+  }
+  return findings
+    .map((f) => {
+      const staticEst = f.staticMetrics?.timeComplexity
+        ? `${f.staticMetrics.timeComplexity} (${f.staticMetrics.confidence})`
+        : 'None (Runtime-Only)';
+      const measuredParts: string[] = [];
+      if (f.runtimeMetrics?.totalTimeMs !== undefined) {
+        measuredParts.push(`Total: ${formatMsForHtml(f.runtimeMetrics.totalTimeMs)}`);
+      }
+      if (f.runtimeMetrics?.cpuPercent !== undefined) {
+        measuredParts.push(`CPU: ${f.runtimeMetrics.cpuPercent}%`);
+      }
+      if (f.runtimeMetrics?.allocatedBytes !== undefined) {
+        measuredParts.push(`Alloc: ${formatBytesForHtml(f.runtimeMetrics.allocatedBytes)}`);
+      }
+      if (f.runtimeMetrics?.callCount !== undefined) {
+        measuredParts.push(`Calls: ${f.runtimeMetrics.callCount}`);
+      }
+      const measuredSummary = measuredParts.length > 0 ? measuredParts.join(' | ') : 'Not executed';
+      const corrStatus = f.correlation?.status ?? 'not-profiled';
+
+      return `<tr>
+        <td><span class="badge badge-${escapeHtml(f.severity)}">${escapeHtml(f.severity.toUpperCase())}</span><div class="muted">${escapeHtml(corrStatus)}</div></td>
+        <td><code>${escapeHtml(f.relativePath)}:${f.range.start.line}</code>${
+          f.functionName ? `<div class="muted">${escapeHtml(f.functionName)}</div>` : ''
+        }</td>
+        <td><strong>${escapeHtml(f.title)}</strong><div class="muted">${escapeHtml(f.correlation?.explanation ?? f.explanation)}</div></td>
+        <td><code>${escapeHtml(staticEst)}</code></td>
+        <td><code>${escapeHtml(measuredSummary)}</code></td>
+        <td>${escapeHtml(f.suggestedImprovement)}</td>
+      </tr>`;
+    })
+    .join('\n');
+}
+
+export function renderPostExecutionReportHtml(
+  report: PostExecutionReport,
+  options?: { includeExportButton?: boolean }
+): string {
+  const measuredRows =
+    report.topMeasuredFunctions.length > 0
+      ? report.topMeasuredFunctions
+          .map(
+            (fn) => `<tr>
+              <td><code>${escapeHtml(fn.qualifiedName)}</code></td>
+              <td><code>${escapeHtml(fn.relativePath)}:${fn.range.start.line}</code></td>
+              <td>${fn.confirmedBottleneck ? '<span class="badge badge-critical">CONFIRMED</span>' : '<span class="badge badge-low">LOW IMPACT</span>'}</td>
+              <td>${escapeHtml(formatMsForHtml(fn.totalTimeMs))}</td>
+              <td>${escapeHtml(formatMsForHtml(fn.selfTimeMs))}</td>
+              <td>${fn.cpuPercent}%</td>
+              <td>${escapeHtml(formatBytesForHtml(fn.allocatedBytes))}</td>
+              <td>${fn.callCount !== undefined ? fn.callCount : 'N/A'}</td>
+              <td><code>${escapeHtml(fn.sourceProfiler)}</code></td>
+            </tr>`
+          )
+          .join('\n')
+      : '<tr><td colspan="9" class="muted">No project functions were sampled or executed during this profiling run.</td></tr>';
+
+  const limitationsHtml =
+    report.limitations.length > 0
+      ? report.limitations.map((item) => `<li>${escapeHtml(item)}</li>`).join('')
+      : '<li class="muted">No additional limitations recorded.</li>';
+
+  const exportBar = options?.includeExportButton
+    ? `<button id="exportHtmlBtn" class="btn">Export HTML Report</button>`
+    : '';
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CostLens Post-Execution Cost Report — ${escapeHtml(report.project.name)}</title>
+  <style>
+    :root {
+      color-scheme: dark light;
+      --bg: #11161d;
+      --card: #1a222d;
+      --border: #2b3748;
+      --text: #e6edf3;
+      --muted: #9aa7b8;
+      --accent: #3fb950;
+    }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 0; padding: 24px; background: var(--bg); color: var(--text); line-height: 1.5; }
+    header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; border-bottom: 1px solid var(--border); padding-bottom: 16px; margin-bottom: 20px; }
+    .tag { display: inline-block; padding: 4px 10px; border-radius: 999px; background: rgba(63,185,80,0.16); color: var(--accent); font-size: 12px; font-weight: 600; margin-bottom: 8px; }
+    h1 { margin: 0 0 4px 0; font-size: 22px; }
+    h2 { margin: 0 0 12px 0; font-size: 16px; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 20px; }
+    .metric { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; }
+    .metric .label { font-size: 12px; color: var(--muted); }
+    .metric .value { font-size: 22px; font-weight: 700; margin-top: 4px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 16px; margin-bottom: 16px; overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; }
+    .env-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 8px; margin: 0; padding: 0; list-style: none; }
+    .env-list li { border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; }
+    .badge { display: inline-block; padding: 2px 7px; border-radius: 4px; font-size: 11px; font-weight: 700; }
+    .badge-critical { background: #6e1414; color: #ffd4d4; }
+    .badge-high { background: #7a3808; color: #ffe0c2; }
+    .badge-medium { background: #5e4b08; color: #fff1b8; }
+    .badge-low { background: #1d3d5c; color: #cfe8ff; }
+    .btn { background: var(--accent); color: #09131d; border: none; padding: 8px 14px; border-radius: 6px; font-weight: 600; cursor: pointer; }
+    code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <div class="tag">${escapeHtml(report.label)}</div>
+      <h1>Post-Execution Cost Report — ${escapeHtml(report.project.name)}</h1>
+      <div class="muted">Generated ${escapeHtml(report.generatedAt)} &bull; Entrypoint: <code>${escapeHtml(report.project.entryRelativePath)}</code> &bull; Profiler: <code>${escapeHtml(report.environment.profilerTool)}</code></div>
+    </div>
+    ${exportBar}
+  </header>
+
+  <section class="grid">
+    <div class="metric"><div class="label">Measured Run Time</div><div class="value">${escapeHtml(formatMsForHtml(report.profiling.totalRunTimeMs))}</div></div>
+    <div class="metric"><div class="label">Peak Memory</div><div class="value">${escapeHtml(formatBytesForHtml(report.profiling.peakMemoryBytes))}</div></div>
+    <div class="metric"><div class="label">Functions Profiled</div><div class="value">${report.profiling.functionsProfiled}</div></div>
+    <div class="metric"><div class="label">Confirmed Bottlenecks</div><div class="value">${report.correlationSummary.confirmedCount + report.correlationSummary.runtimeOnlyCount}</div></div>
+    <div class="metric"><div class="label">Low Runtime Impact</div><div class="value">${report.correlationSummary.lowImpactCount}</div></div>
+    <div class="metric"><div class="label">Unconfirmed (Not Hit)</div><div class="value">${report.correlationSummary.unconfirmedCount}</div></div>
+  </section>
+
+  <section class="card">
+    <h2>Execution Environment &amp; Provenance</h2>
+    <ul class="env-list">
+      <li><div class="muted">Operating System</div><strong>${escapeHtml(report.environment.os)}</strong></li>
+      <li><div class="muted">Runtime Version</div><strong>${escapeHtml(report.environment.runtimeOrCompilerVersion)}</strong></li>
+      <li><div class="muted">Profiler Tool &amp; Version</div><strong>${escapeHtml(report.environment.profilerTool)} (${escapeHtml(report.environment.toolVersion)})</strong></li>
+      <li><div class="muted">Profiled Input</div><code>${escapeHtml(report.environment.inputDescription)}</code></li>
+    </ul>
+  </section>
+
+  <section class="card">
+    <h2>Measured Function Profile</h2>
+    <table>
+      <thead>
+        <tr><th>Function</th><th>Location</th><th>Status</th><th>Total Time</th><th>Self Time</th><th>CPU %</th><th>Allocated Memory</th><th>Calls</th><th>Profiler</th></tr>
+      </thead>
+      <tbody>${measuredRows}</tbody>
+    </table>
+  </section>
+
+  <section class="card">
+    <h2>Confirmed Static Hotspots (${report.confirmedBottlenecks.length})</h2>
+    <table>
+      <thead><tr><th>Severity &amp; Status</th><th>Location</th><th>Finding &amp; Correlation</th><th>Static Estimate</th><th>Measured Runtime</th><th>Suggested Improvement</th></tr></thead>
+      <tbody>${renderCorrelatedRows(report.confirmedBottlenecks)}</tbody>
+    </table>
+  </section>
+
+  <section class="card">
+    <h2>Runtime-Only Bottlenecks (${report.runtimeOnlyBottlenecks.length})</h2>
+    <table>
+      <thead><tr><th>Severity &amp; Status</th><th>Location</th><th>Finding &amp; Correlation</th><th>Static Estimate</th><th>Measured Runtime</th><th>Suggested Improvement</th></tr></thead>
+      <tbody>${renderCorrelatedRows(report.runtimeOnlyBottlenecks)}</tbody>
+    </table>
+  </section>
+
+  <section class="card">
+    <h2>Static Hotspots with Low Runtime Impact (${report.lowRuntimeImpactFindings.length})</h2>
+    <table>
+      <thead><tr><th>Severity &amp; Status</th><th>Location</th><th>Finding &amp; Correlation</th><th>Static Estimate</th><th>Measured Runtime</th><th>Suggested Improvement</th></tr></thead>
+      <tbody>${renderCorrelatedRows(report.lowRuntimeImpactFindings)}</tbody>
+    </table>
+  </section>
+
+  <section class="card">
+    <h2>Unconfirmed Static Hotspots (${report.unconfirmedStaticHotspots.length})</h2>
+    <table>
+      <thead><tr><th>Severity &amp; Status</th><th>Location</th><th>Finding &amp; Correlation</th><th>Static Estimate</th><th>Measured Runtime</th><th>Suggested Improvement</th></tr></thead>
+      <tbody>${renderCorrelatedRows(report.unconfirmedStaticHotspots)}</tbody>
+    </table>
+  </section>
+
+  <section class="card">
+    <h2>Profiler Limitations &amp; Measurement Notes</h2>
     <ul>${limitationsHtml}</ul>
   </section>
 

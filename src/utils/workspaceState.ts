@@ -1,5 +1,10 @@
 import { EventEmitter } from 'events';
-import { CostFinding, ProjectScanSummary, StaticAnalysisSummary } from '../core/findings';
+import {
+  CostFinding,
+  ProjectScanSummary,
+  RuntimeProfilingSummary,
+  StaticAnalysisSummary,
+} from '../core/findings';
 import { PythonToolchainStatus } from '../integrations/toolManager';
 
 export type ScanStatus = 'idle' | 'scanning' | 'ready' | 'cancelled' | 'error';
@@ -13,6 +18,7 @@ export interface WorkspaceSnapshot {
   lastError?: string;
   scanSummary?: ProjectScanSummary;
   analysisSummary?: StaticAnalysisSummary;
+  profilingSummary?: RuntimeProfilingSummary;
   pythonToolchain?: PythonToolchainStatus;
   findings: CostFinding[];
 }
@@ -102,6 +108,40 @@ export class WorkspaceStateStore extends EventEmitter {
     this.emit('change', this.state);
   }
 
+  public setProfiling(): void {
+    this.state = {
+      ...this.state,
+      profilingStatus: 'running',
+      lastError: undefined,
+    };
+    this.emit('change', this.state);
+  }
+
+  public setProfilingResult(
+    profilingSummary: RuntimeProfilingSummary,
+    findings: CostFinding[],
+    pythonToolchain?: PythonToolchainStatus
+  ): void {
+    this.state = {
+      ...this.state,
+      profilingStatus: 'completed',
+      lastError: undefined,
+      profilingSummary,
+      findings,
+      pythonToolchain: pythonToolchain ?? this.state.pythonToolchain,
+    };
+    this.emit('change', this.state);
+  }
+
+  public setProfilingError(message: string): void {
+    this.state = {
+      ...this.state,
+      profilingStatus: 'error',
+      lastError: message,
+    };
+    this.emit('change', this.state);
+  }
+
   public clear(): void {
     this.state = {
       scanStatus: 'idle',
@@ -110,6 +150,7 @@ export class WorkspaceStateStore extends EventEmitter {
       findings: [],
       scanSummary: undefined,
       analysisSummary: undefined,
+      profilingSummary: undefined,
       pythonToolchain: undefined,
       lastError: undefined,
     };

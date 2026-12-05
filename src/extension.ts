@@ -1,6 +1,10 @@
 import * as vscode from 'vscode';
 import { runAnalyzeProjectCommand } from './commands/analyzeProject';
-import { runGeneratePreExecutionReportCommand } from './commands/generateReport';
+import {
+  runGeneratePostExecutionReportCommand,
+  runGeneratePreExecutionReportCommand,
+} from './commands/generateReport';
+import { runProfileProjectCommand } from './commands/profileProject';
 import { runScanProjectCommand } from './commands/scanProject';
 import { SourceRange } from './core/findings';
 import { CostLensCodeActionProvider } from './providers/codeActionProvider';
@@ -89,6 +93,14 @@ export function activate(context: vscode.ExtensionContext): void {
     runGeneratePreExecutionReportCommand(store, logger, context.extensionPath)
   );
 
+  const profileCmd = vscode.commands.registerCommand('costlens.profileProject', () =>
+    runProfileProjectCommand(store, logger, context.extensionPath)
+  );
+
+  const postReportCmd = vscode.commands.registerCommand('costlens.generatePostReport', () =>
+    runGeneratePostExecutionReportCommand(store, logger, context.extensionPath)
+  );
+
   const refreshCmd = vscode.commands.registerCommand('costlens.refreshDashboard', () => {
     dashboardProvider.refresh();
     findingsProvider.refresh();
@@ -141,6 +153,8 @@ export function activate(context: vscode.ExtensionContext): void {
     scanCmd,
     analyzeCmd,
     preReportCmd,
+    profileCmd,
+    postReportCmd,
     refreshCmd,
     clearCmd,
     openSettingsCmd,

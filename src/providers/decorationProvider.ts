@@ -55,13 +55,17 @@ export class CostLensDecorationProvider implements vscode.Disposable {
       const lineRange = editor.document.lineAt(lineIdx).range;
       const complexity = f.staticMetrics?.timeComplexity ? ` ${f.staticMetrics.timeComplexity}` : '';
       const isConfirmed = f.runtimeMetrics?.confirmedBottleneck === true;
+      const measuredSuffix =
+        isConfirmed && f.runtimeMetrics?.totalTimeMs !== undefined
+          ? ` ${f.runtimeMetrics.totalTimeMs.toFixed(1)} ms (${f.runtimeMetrics.cpuPercent ?? 0}% CPU)`
+          : '';
 
       const dec: vscode.DecorationOptions = {
         range: lineRange,
         renderOptions: {
           after: {
             contentText: isConfirmed
-              ? `CostLens [Confirmed]:${complexity}`
+              ? `CostLens [Confirmed]:${measuredSuffix}${complexity}`
               : `CostLens [Est.]:${complexity}`,
           },
         },

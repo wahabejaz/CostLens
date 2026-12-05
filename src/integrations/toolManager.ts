@@ -23,6 +23,7 @@ export interface ToolProbeStatus {
 export interface PythonToolchainStatus {
   python: PythonCommandSpec | null;
   radon: ToolProbeStatus;
+  scalene: ToolProbeStatus;
   limitations: string[];
 }
 
@@ -86,6 +87,39 @@ async function probeRadonOnInterpreter(
     return {
       available: false,
       reason: 'Radon package is not installed in this Python environment.',
+    };
+  } catch (err) {
+    return {
+      available: false,
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+async function probeScaleneOnInterpreter(
+  python: PythonCommandSpec,
+  timeoutMs: number
+): Promise<{ available: boolean; version?: string; reason?: string }> {
+  try {
+    const scaleneProbe = await runProcess(
+      python.command,
+      [
+        ...python.prefixArgs,
+        '-c',
+        'import importlib.metadata, importlib.util, json; spec = importlib.util.find_spec("scalene"); assert spec is not None; ver = "unknown";\ntry:\n ver = importlib.metadata.version("scalene")\nexcept Exception:\n pass\nprint(json.dumps({"version": ver}))',
+      ],
+      { timeoutMs: Math.min(timeoutMs, 5000) }
+    );
+    if (scaleneProbe.exitCode === 0 && scaleneProbe.stdout.trim()) {
+      const parsed = JSON.parse(scaleneProbe.stdout.trim()) as { version?: string };
+      return {
+        available: true,
+        version: parsed.version ?? 'unknown',
+      };
+    }
+    return {
+      available: false,
+      reason: 'Scalene package is not installed in this Python environment.',
     };
   } catch (err) {
     return {
@@ -167,6 +201,11 @@ export async function detectPythonToolchain(options: {
         installHint: 'Install Python 3.10+ and run: pip install radon',
         reason: 'Python interpreter unavailable.',
       },
+      scalene: {
+        available: false,
+        installHint: 'Install Python 3.10+ and run: pip install scalene',
+        reason: 'Python interpreter unavailable.',
+      },
       limitations,
     };
   }
@@ -180,9 +219,14 @@ export async function detectPythonToolchain(options: {
     );
   }
 
-  // Probe Radon on primary Python first (fast path)
-  const primaryRadon = await probeRadonOnInterpreter(python, timeoutMs);
+  // Probe Radon and Scalene on primary Python first (fast path)
+  const [primaryRadon, primaryScalene] = await Promise.all([
+    probeRadonOnInterpreter(python, timeoutMs),
+    probeScaleneOnInterpreter(python, timeoutMs),
+  ]);
+
   let radonStatus: ToolProbeStatus | undefined;
+  let scaleneStatus: ToolProbeStatus | undefined;
 
   if (primaryRadon.available) {
     radonStatus = {
@@ -190,8 +234,20 @@ export async function detectPythonToolchain(options: {
       version: primaryRadon.version,
       python,
     };
-  } else {
-    // Only probe remaining interpreters if primary Python (e.g. project .venv) lacks Radon
+  }
+  if (primaryScalene.available) {
+    scaleneStatus = {
+      available: true,
+      version: primaryScalene.version,
+      python,
+      reason: isWindows()
+        ? 'Scalene detected on Windows (CPU/memory sampling may be partial; CostLens automatically supplements/falls back to cProfile + tracemalloc).'
+        : undefined,
+    };
+  }
+
+  if (!radonStatus || !scaleneStatus) {
+    // Only probe remaining interpreters if primary Python lacks Radon or Scalene
     const remainingCandidates = rawCandidates.slice(primaryCandidateIndex + 1);
     const probedFallbacks = await Promise.all(
       remainingCandidates.map((c) => probePythonCandidate(c.command, c.prefixArgs, timeoutMs))
@@ -211,14 +267,29 @@ export async function detectPythonToolchain(options: {
     }
 
     for (const fb of uniqueFallbacks) {
-      const probe = await probeRadonOnInterpreter(fb, timeoutMs);
-      if (probe.available) {
-        radonStatus = {
-          available: true,
-          version: probe.version,
-          python: fb,
-          reason: `Resolved from fallback Python (${fb.executablePath}) since not installed in ${python.executablePath}.`,
-        };
+      if (!radonStatus) {
+        const probe = await probeRadonOnInterpreter(fb, timeoutMs);
+        if (probe.available) {
+          radonStatus = {
+            available: true,
+            version: probe.version,
+            python: fb,
+            reason: `Resolved from fallback Python (${fb.executablePath}) since not installed in ${python.executablePath}.`,
+          };
+        }
+      }
+      if (!scaleneStatus) {
+        const probe = await probeScaleneOnInterpreter(fb, timeoutMs);
+        if (probe.available) {
+          scaleneStatus = {
+            available: true,
+            version: probe.version,
+            python: fb,
+            reason: `Resolved from fallback Python (${fb.executablePath}) since not installed in ${python.executablePath}.`,
+          };
+        }
+      }
+      if (radonStatus && scaleneStatus) {
         break;
       }
     }
@@ -236,9 +307,19 @@ export async function detectPythonToolchain(options: {
     );
   }
 
+  if (!scaleneStatus) {
+    const installHint = `${python.displayPath} -m pip install scalene`;
+    scaleneStatus = {
+      available: false,
+      installHint,
+      reason: 'Scalene is not installed; CostLens will use built-in cProfile + tracemalloc + timeit profiling.',
+    };
+  }
+
   return {
     python,
     radon: radonStatus,
+    scalene: scaleneStatus,
     limitations,
   };
 }

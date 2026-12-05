@@ -1,7 +1,10 @@
 import {
   AnalyzedFunctionSummary,
   CostFinding,
+  ProfiledFunctionSummary,
   ProjectScanSummary,
+  RuntimeEnvironment,
+  RuntimeProfilingSummary,
   StaticAnalysisSummary,
 } from '../core/findings';
 import { PythonToolchainStatus } from '../integrations/toolManager';
@@ -95,5 +98,107 @@ export function buildPreExecutionReport(options: {
     optimizationOpportunities: findings.filter((f) => Boolean(f.suggestedImprovement)),
     parseErrors: analysisSummary.parseErrors,
     limitations: analysisSummary.limitations,
+  };
+}
+
+export interface PostExecutionReport {
+  reportType: 'post-execution';
+  label: string;
+  generatedAt: string;
+  project: {
+    name: string;
+    rootPath: string;
+    languageMode: string;
+    entryRelativePath: string;
+  };
+  environment: RuntimeEnvironment;
+  profiling: {
+    profiledAt: string;
+    durationMs: number;
+    totalRunTimeMs: number;
+    peakMemoryBytes?: number;
+    profilerMode: 'auto' | 'scalene' | 'builtin';
+    functionsProfiled: number;
+    confirmedBottlenecksCount: number;
+    runtimeOnlyCount: number;
+  };
+  topMeasuredFunctions: ProfiledFunctionSummary[];
+  correlationSummary: {
+    confirmedCount: number;
+    lowImpactCount: number;
+    unconfirmedCount: number;
+    runtimeOnlyCount: number;
+    notProfiledCount: number;
+  };
+  confirmedBottlenecks: CostFinding[];
+  runtimeOnlyBottlenecks: CostFinding[];
+  lowRuntimeImpactFindings: CostFinding[];
+  unconfirmedStaticHotspots: CostFinding[];
+  notProfiledFindings: CostFinding[];
+  limitations: string[];
+}
+
+export function buildPostExecutionReport(options: {
+  scanSummary: ProjectScanSummary;
+  profilingSummary: RuntimeProfilingSummary;
+  findings: CostFinding[];
+}): PostExecutionReport {
+  const { scanSummary, profilingSummary, findings } = options;
+
+  const confirmedBottlenecks = findings.filter(
+    (f) => f.correlation?.status === 'confirmed'
+  );
+  const runtimeOnlyBottlenecks = findings.filter(
+    (f) => f.correlation?.status === 'runtime-only'
+  );
+  const lowRuntimeImpactFindings = findings.filter(
+    (f) => f.correlation?.status === 'low-runtime-impact'
+  );
+  const unconfirmedStaticHotspots = findings.filter(
+    (f) => f.correlation?.status === 'unconfirmed-hotspot'
+  );
+  const notProfiledFindings = findings.filter(
+    (f) => !f.correlation || f.correlation.status === 'not-profiled'
+  );
+
+  const topMeasuredFunctions = [...profilingSummary.functions].sort(
+    (a, b) => b.totalTimeMs - a.totalTimeMs || b.cpuPercent - a.cpuPercent
+  );
+
+  return {
+    reportType: 'post-execution',
+    label: 'Measured Runtime Profile (Post-Execution)',
+    generatedAt: new Date().toISOString(),
+    project: {
+      name: scanSummary.projectName,
+      rootPath: scanSummary.rootPath,
+      languageMode: scanSummary.languageMode,
+      entryRelativePath: profilingSummary.entryRelativePath,
+    },
+    environment: profilingSummary.environment,
+    profiling: {
+      profiledAt: profilingSummary.profiledAt,
+      durationMs: profilingSummary.durationMs,
+      totalRunTimeMs: profilingSummary.totalRunTimeMs,
+      peakMemoryBytes: profilingSummary.peakMemoryBytes,
+      profilerMode: profilingSummary.profilerMode,
+      functionsProfiled: profilingSummary.functions.length,
+      confirmedBottlenecksCount: profilingSummary.confirmedBottlenecksCount,
+      runtimeOnlyCount: profilingSummary.runtimeOnlyCount,
+    },
+    topMeasuredFunctions,
+    correlationSummary: {
+      confirmedCount: confirmedBottlenecks.length,
+      lowImpactCount: lowRuntimeImpactFindings.length,
+      unconfirmedCount: unconfirmedStaticHotspots.length,
+      runtimeOnlyCount: runtimeOnlyBottlenecks.length,
+      notProfiledCount: notProfiledFindings.length,
+    },
+    confirmedBottlenecks,
+    runtimeOnlyBottlenecks,
+    lowRuntimeImpactFindings,
+    unconfirmedStaticHotspots,
+    notProfiledFindings,
+    limitations: profilingSummary.limitations,
   };
 }
