@@ -55,6 +55,16 @@
         "icon": "$(search)"
       },
       {
+        "command": "costlens.analyzeProject",
+        "title": "CostLens: Analyze Code",
+        "icon": "$(beaker)"
+      },
+      {
+        "command": "costlens.generatePreReport",
+        "title": "CostLens: Generate Pre-Execution Report",
+        "icon": "$(file-text)"
+      },
+      {
         "command": "costlens.refreshDashboard",
         "title": "CostLens: Refresh Dashboard",
         "icon": "$(refresh)"
@@ -82,14 +92,24 @@
           "group": "navigation@1"
         },
         {
-          "command": "costlens.refreshDashboard",
+          "command": "costlens.analyzeProject",
           "when": "view == costlens.dashboard",
           "group": "navigation@2"
         },
         {
-          "command": "costlens.openSettings",
+          "command": "costlens.generatePreReport",
           "when": "view == costlens.dashboard",
           "group": "navigation@3"
+        },
+        {
+          "command": "costlens.refreshDashboard",
+          "when": "view == costlens.dashboard",
+          "group": "navigation@4"
+        },
+        {
+          "command": "costlens.openSettings",
+          "when": "view == costlens.dashboard",
+          "group": "navigation@5"
         },
         {
           "command": "costlens.clearResults",
@@ -146,6 +166,12 @@
           "default": 30000,
           "minimum": 1000,
           "description": "Timeout in milliseconds for external analysis, profiling, and benchmark subprocesses."
+        },
+        "costlens.cyclomaticComplexityThreshold": {
+          "type": "number",
+          "default": 10,
+          "minimum": 2,
+          "description": "McCabe cyclomatic complexity threshold above which CostLens reports a control-flow complexity finding."
         }
       }
     }

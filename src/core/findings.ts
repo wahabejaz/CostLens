@@ -186,3 +186,40 @@ export interface ProjectScanSummary {
   excludedCount: number;
   cancelled: boolean;
 }
+
+export interface AnalyzedFunctionSummary {
+  language: SupportedLanguage;
+  filePath: string;
+  relativePath: string;
+  name: string;
+  qualifiedName: string;
+  range: SourceRange;
+  loopCount: number;
+  maxLoopDepth: number;
+  conditionalCount: number;
+  callCount: number;
+  isRecursive: boolean;
+  estimatedTimeComplexity: string;
+  estimatedSpaceComplexity: string;
+  cyclomaticComplexity?: number;
+  cyclomaticRank?: string;
+  halstead?: HalsteadMetrics;
+  confidence: ConfidenceLevel;
+  confidenceReason: string;
+}
+
+export interface StaticAnalysisSummary {
+  analyzedAt: string;
+  durationMs: number;
+  filesAnalyzed: number;
+  functionsAnalyzed: number;
+  classesFound: number;
+  complexityDistribution: Record<string, number>;
+  highPriorityCount: number;
+  cpuConcernsCount: number;
+  memoryConcernsCount: number;
+  optimizationOpportunitiesCount: number;
+  functions: AnalyzedFunctionSummary[];
+  parseErrors: Array<{ relativePath: string; error: string }>;
+  limitations: string[];
+}

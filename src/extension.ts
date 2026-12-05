@@ -1,6 +1,13 @@
 import * as vscode from 'vscode';
+import { runAnalyzeProjectCommand } from './commands/analyzeProject';
+import { runGeneratePreExecutionReportCommand } from './commands/generateReport';
 import { runScanProjectCommand } from './commands/scanProject';
 import { SourceRange } from './core/findings';
+import { CostLensCodeActionProvider } from './providers/codeActionProvider';
+import { CostLensCodeLensProvider } from './providers/codeLensProvider';
+import { CostLensDecorationProvider } from './providers/decorationProvider';
+import { CostLensDiagnosticsProvider } from './providers/diagnosticsProvider';
+import { CostLensHoverProvider } from './providers/hoverProvider';
 import { DashboardTreeProvider, FindingsTreeProvider } from './providers/treeViewProvider';
 import { Logger } from './utils/logger';
 import { WorkspaceStateStore } from './utils/workspaceState';
@@ -29,6 +36,11 @@ export function activate(context: vscode.ExtensionContext): void {
 
   const dashboardProvider = new DashboardTreeProvider(store);
   const findingsProvider = new FindingsTreeProvider(store);
+  const diagnosticsProvider = new CostLensDiagnosticsProvider(store);
+  const codeLensProvider = new CostLensCodeLensProvider(store);
+  const hoverProvider = new CostLensHoverProvider(store);
+  const codeActionProvider = new CostLensCodeActionProvider();
+  const decorationProvider = new CostLensDecorationProvider(store);
 
   const dashboardView = vscode.window.createTreeView('costlens.dashboard', {
     treeDataProvider: dashboardProvider,
@@ -37,8 +49,44 @@ export function activate(context: vscode.ExtensionContext): void {
     treeDataProvider: findingsProvider,
   });
 
+  const supportedSelector: vscode.DocumentSelector = [
+    { language: 'python', scheme: 'file' },
+    { language: 'cpp', scheme: 'file' },
+  ];
+
+  const codeLensRegistration = vscode.languages.registerCodeLensProvider(
+    supportedSelector,
+    codeLensProvider
+  );
+  const hoverRegistration = vscode.languages.registerHoverProvider(
+    supportedSelector,
+    hoverProvider
+  );
+  const codeActionRegistration = vscode.languages.registerCodeActionsProvider(
+    supportedSelector,
+    codeActionProvider,
+    { providedCodeActionKinds: CostLensCodeActionProvider.providedCodeActionKinds }
+  );
+
+  const activeEditorListener = vscode.window.onDidChangeActiveTextEditor((editor) => {
+    if (editor) {
+      decorationProvider.applyToEditor(editor);
+    }
+  });
+  const openDocListener = vscode.workspace.onDidOpenTextDocument(() => {
+    decorationProvider.refreshAllVisibleEditors();
+  });
+
   const scanCmd = vscode.commands.registerCommand('costlens.scanProject', () =>
     runScanProjectCommand(store, logger)
+  );
+
+  const analyzeCmd = vscode.commands.registerCommand('costlens.analyzeProject', () =>
+    runAnalyzeProjectCommand(store, logger, context.extensionPath)
+  );
+
+  const preReportCmd = vscode.commands.registerCommand('costlens.generatePreReport', () =>
+    runGeneratePreExecutionReportCommand(store, logger, context.extensionPath)
   );
 
   const refreshCmd = vscode.commands.registerCommand('costlens.refreshDashboard', () => {
@@ -64,8 +112,14 @@ export function activate(context: vscode.ExtensionContext): void {
       const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(filePath));
       const editor = await vscode.window.showTextDocument(doc);
       if (range) {
-        const start = new vscode.Position(Math.max(0, range.start.line - 1), Math.max(0, range.start.column - 1));
-        const end = new vscode.Position(Math.max(0, range.end.line - 1), Math.max(0, range.end.column - 1));
+        const start = new vscode.Position(
+          Math.max(0, range.start.line - 1),
+          Math.max(0, range.start.column - 1)
+        );
+        const end = new vscode.Position(
+          Math.max(0, range.end.line - 1),
+          Math.max(0, range.end.column - 1)
+        );
         const vsRange = new vscode.Range(start, end);
         editor.selection = new vscode.Selection(start, end);
         editor.revealRange(vsRange, vscode.TextEditorRevealType.InCenter);
@@ -77,7 +131,16 @@ export function activate(context: vscode.ExtensionContext): void {
     outputChannel,
     dashboardView,
     findingsView,
+    diagnosticsProvider,
+    decorationProvider,
+    codeLensRegistration,
+    hoverRegistration,
+    codeActionRegistration,
+    activeEditorListener,
+    openDocListener,
     scanCmd,
+    analyzeCmd,
+    preReportCmd,
     refreshCmd,
     clearCmd,
     openSettingsCmd,

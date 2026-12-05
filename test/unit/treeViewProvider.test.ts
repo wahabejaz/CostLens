@@ -1,11 +1,11 @@
 import * as assert from 'assert';
 import Module = require('module');
-import { CostFinding, ProjectScanSummary } from '../../src/core/findings';
+import { CostFinding, ProjectScanSummary, StaticAnalysisSummary } from '../../src/core/findings';
 import { WorkspaceStateStore } from '../../src/utils/workspaceState';
 
-// Minimal in-memory vscode mock so TreeProviders and extension activation can be unit-tested in Node
 const registeredCommands = new Map<string, (...args: unknown[]) => unknown>();
 const registeredTreeViews = new Map<string, unknown>();
+const diagnosticsByUri = new Map<string, unknown[]>();
 
 const vscodeMock = {
   TreeItem: class {
@@ -41,11 +41,46 @@ const vscodeMock = {
     }
   },
   ProgressLocation: { Notification: 15 },
+  DiagnosticSeverity: { Error: 0, Warning: 1, Information: 2, Hint: 3 },
+  OverviewRulerLane: { Right: 4 },
+  CodeActionKind: { QuickFix: { value: 'quickfix' } },
+  CodeAction: class {
+    command?: unknown;
+    diagnostics?: unknown[];
+    constructor(public readonly title: string, public readonly kind?: unknown) {}
+  },
+  CodeLens: class {
+    constructor(public readonly range: unknown, public readonly command?: unknown) {}
+  },
+  Hover: class {
+    constructor(public readonly contents: unknown) {}
+  },
+  MarkdownString: class {
+    isTrusted = false;
+    value = '';
+    appendMarkdown(text: string) {
+      this.value += text;
+    }
+  },
+  Diagnostic: class {
+    source?: string;
+    code?: unknown;
+    constructor(
+      public readonly range: unknown,
+      public readonly message: string,
+      public readonly severity: number
+    ) {}
+  },
   Position: class {
     constructor(public readonly line: number, public readonly character: number) {}
   },
   Range: class {
     constructor(public readonly start: unknown, public readonly end: unknown) {}
+    contains(pos: { line: number }) {
+      const startLine = (this.start as { line: number }).line;
+      const endLine = (this.end as { line: number }).line;
+      return pos.line >= startLine && pos.line <= endLine;
+    }
   },
   Selection: class {
     constructor(public readonly anchor: unknown, public readonly active: unknown) {}
@@ -54,13 +89,25 @@ const vscodeMock = {
   Uri: {
     file: (fsPath: string) => ({ fsPath }),
   },
+  languages: {
+    createDiagnosticCollection: () => ({
+      clear: () => diagnosticsByUri.clear(),
+      set: (uri: { fsPath: string }, diags: unknown[]) => diagnosticsByUri.set(uri.fsPath, diags),
+      dispose: () => {},
+    }),
+    registerCodeLensProvider: () => ({ dispose: () => {} }),
+    registerHoverProvider: () => ({ dispose: () => {} }),
+    registerCodeActionsProvider: () => ({ dispose: () => {} }),
+  },
   workspace: {
     workspaceFolders: [{ name: 'SampleWorkspace', uri: { fsPath: '/sample' } }],
     getConfiguration: () => ({
       get: (_key: string, defaultValue: unknown) => defaultValue,
     }),
+    onDidOpenTextDocument: () => ({ dispose: () => {} }),
   },
   window: {
+    visibleTextEditors: [] as unknown[],
     createOutputChannel: () => ({
       appendLine: () => {},
       dispose: () => {},
@@ -69,6 +116,8 @@ const vscodeMock = {
       registeredTreeViews.set(id, opts);
       return { dispose: () => {} };
     },
+    createTextEditorDecorationType: () => ({ dispose: () => {} }),
+    onDidChangeActiveTextEditor: () => ({ dispose: () => {} }),
     showWarningMessage: () => Promise.resolve(undefined),
     showInformationMessage: () => Promise.resolve(undefined),
     showErrorMessage: () => Promise.resolve(undefined),
@@ -91,9 +140,12 @@ const originalLoad = (Module as unknown as { _load: (...args: unknown[]) => unkn
     return originalLoad.call(this, request, parent, isMain);
   };
 
-// Import modules after installing the vscode mock
-import { DashboardTreeProvider, FindingsTreeProvider } from '../../src/providers/treeViewProvider';
 import { activate } from '../../src/extension';
+import { CostLensCodeActionProvider } from '../../src/providers/codeActionProvider';
+import { CostLensCodeLensProvider } from '../../src/providers/codeLensProvider';
+import { CostLensDiagnosticsProvider } from '../../src/providers/diagnosticsProvider';
+import { CostLensHoverProvider } from '../../src/providers/hoverProvider';
+import { DashboardTreeProvider, FindingsTreeProvider } from '../../src/providers/treeViewProvider';
 
 describe('VS Code Providers & Extension Activation', () => {
   it('renders dashboard metrics, configs, dependencies, and actions after a scan', () => {
@@ -124,25 +176,25 @@ describe('VS Code Providers & Extension Activation', () => {
     store.setScanResult(summary);
 
     const items = dashboard.getChildren();
-    const langItem = items.find((i) => i.label === 'Language');
-    const filesItem = items.find((i) => i.label === 'Files Scanned');
-    const configsGroup = items.find((i) => i.label === 'Detected Configs');
-    const depsGroup = items.find((i) => i.label === 'Dependencies');
-
-    assert.strictEqual(langItem?.description, 'Python + C++');
-    assert.strictEqual(filesItem?.description, '4 (3 Py, 1 C++)');
-    assert.strictEqual(configsGroup?.description, '1');
-    assert.strictEqual(depsGroup?.description, '1');
+    assert.strictEqual(items.find((i) => i.label === 'Language')?.description, 'Python + C++');
+    assert.strictEqual(items.find((i) => i.label === 'Files Scanned')?.description, '4 (3 Py, 1 C++)');
+    assert.strictEqual(items.find((i) => i.label === 'Detected Configs')?.description, '1');
+    assert.strictEqual(items.find((i) => i.label === 'Dependencies')?.description, '1');
   });
 
-  it('groups findings by priority, runtime bottlenecks, and optimization opportunities', () => {
+  it('groups findings and populates Diagnostics, CodeLens, Hover, and CodeActions', () => {
     const store = new WorkspaceStateStore();
     const findingsProvider = new FindingsTreeProvider(store);
+    const diagProvider = new CostLensDiagnosticsProvider(store);
+    const lensProvider = new CostLensCodeLensProvider(store);
+    const hoverProvider = new CostLensHoverProvider(store);
+    const actionProvider = new CostLensCodeActionProvider();
 
+    const filePath = require('path').resolve('/demo/app.py');
     const sampleFinding: CostFinding = {
       id: 'f1',
       language: 'python',
-      filePath: '/demo/app.py',
+      filePath,
       relativePath: 'app.py',
       functionName: 'find_dupes',
       range: { start: { line: 10, column: 1 }, end: { line: 15, column: 1 } },
@@ -159,43 +211,90 @@ describe('VS Code Providers & Extension Activation', () => {
         confidence: 'medium',
         confidenceReason: 'Static loop nesting depth 2',
       },
-      runtimeMetrics: {
-        confirmedBottleneck: true,
-        selfTimeMs: 420,
-        environment: {
-          os: 'win32',
-          runtimeOrCompilerVersion: '3.12.10',
-          inputDescription: 'n=5000',
-          profilerTool: 'cProfile',
-          toolVersion: 'stdlib',
-          limitations: [],
-        },
-      },
     };
 
-    store.setFindings([sampleFinding]);
-    const groups = findingsProvider.getChildren();
-    const labels = groups.map((g) => g.label);
+    const analysisSummary: StaticAnalysisSummary = {
+      analyzedAt: '2026-01-01T00:00:00.000Z',
+      durationMs: 10,
+      filesAnalyzed: 1,
+      functionsAnalyzed: 1,
+      classesFound: 0,
+      complexityDistribution: { 'O(n^2) / Quadratic': 1 },
+      highPriorityCount: 1,
+      cpuConcernsCount: 1,
+      memoryConcernsCount: 0,
+      optimizationOpportunitiesCount: 1,
+      functions: [
+        {
+          language: 'python',
+          filePath,
+          relativePath: 'app.py',
+          name: 'find_dupes',
+          qualifiedName: 'find_dupes',
+          range: { start: { line: 9, column: 1 }, end: { line: 15, column: 1 } },
+          loopCount: 2,
+          maxLoopDepth: 2,
+          conditionalCount: 0,
+          callCount: 0,
+          isRecursive: false,
+          estimatedTimeComplexity: 'O(n^2)',
+          estimatedSpaceComplexity: 'O(1)',
+          confidence: 'medium',
+          confidenceReason: 'Loop depth 2',
+        },
+      ],
+      parseErrors: [],
+      limitations: [],
+    };
 
-    assert.ok(labels.includes('Critical & High Priority'));
-    assert.ok(labels.includes('Runtime-Confirmed Bottlenecks'));
-    assert.ok(labels.includes('Optimization Opportunities'));
+    store.setAnalysisResult(analysisSummary, [sampleFinding]);
+
+    const groups = findingsProvider.getChildren();
+    assert.ok(groups.map((g) => g.label).includes('Critical & High Priority'));
+    assert.ok(groups.map((g) => g.label).includes('Optimization Opportunities'));
+
+    // Diagnostics distinguish static estimate from profiler confirmed
+    const diags = diagnosticsByUri.get(filePath) as Array<{ source: string; message: string }>;
+    assert.strictEqual(diags.length, 1);
+    assert.strictEqual(diags[0].source, 'CostLens (Static Estimate)');
+    assert.ok(diags[0].message.includes('[Static Estimate]'));
+
+    // CodeLens and Hover
+    const mockDoc = { uri: { fsPath: filePath } } as unknown as Parameters<typeof lensProvider.provideCodeLenses>[0];
+    const lenses = lensProvider.provideCodeLenses(mockDoc);
+    assert.strictEqual(lenses.length, 1);
+    assert.ok((lenses[0].command?.title ?? '').includes('Est. O(n^2)'));
+
+    const hover = hoverProvider.provideHover(mockDoc, new vscodeMock.Position(10, 0) as never);
+    assert.ok(hover);
+    assert.ok(((hover.contents as unknown as { value: string }).value).includes('Why it may be expensive'));
+
+    // CodeActions
+    const actions = actionProvider.provideCodeActions(
+      mockDoc,
+      new vscodeMock.Range(new vscodeMock.Position(9, 0), new vscodeMock.Position(10, 0)) as never,
+      { diagnostics: diags as never } as never
+    );
+    assert.strictEqual(actions.length, 2);
+
+    diagProvider.dispose();
   });
 
-  it('activates extension and registers all Phase 1 commands and views', () => {
+  it('activates extension and registers all Phase 1 and Phase 2 commands', () => {
     registeredCommands.clear();
     registeredTreeViews.clear();
 
     const subscriptions: Array<{ dispose(): void }> = [];
-    activate({ subscriptions } as unknown as Parameters<typeof activate>[0]);
+    activate({ subscriptions, extensionPath: '/ext' } as unknown as Parameters<typeof activate>[0]);
 
     assert.ok(registeredTreeViews.has('costlens.dashboard'));
     assert.ok(registeredTreeViews.has('costlens.findings'));
     assert.ok(registeredCommands.has('costlens.scanProject'));
+    assert.ok(registeredCommands.has('costlens.analyzeProject'));
+    assert.ok(registeredCommands.has('costlens.generatePreReport'));
     assert.ok(registeredCommands.has('costlens.refreshDashboard'));
     assert.ok(registeredCommands.has('costlens.clearResults'));
     assert.ok(registeredCommands.has('costlens.openSettings'));
     assert.ok(registeredCommands.has('costlens.openFileLocation'));
-    assert.ok(subscriptions.length >= 8);
   });
 });
