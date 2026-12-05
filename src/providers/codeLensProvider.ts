@@ -13,25 +13,53 @@ export class CostLensCodeLensProvider implements vscode.CodeLensProvider {
   public provideCodeLenses(document: vscode.TextDocument): vscode.CodeLens[] {
     const snapshot = this.store.getSnapshot();
     const functions = snapshot.analysisSummary?.functions ?? [];
+    const profiledFunctions = snapshot.profilingSummary?.functions ?? [];
     const docPath = path.resolve(document.uri.fsPath);
     const lenses: vscode.CodeLens[] = [];
 
     const fileFindings = snapshot.findings.filter(
       (f) => path.resolve(f.filePath) === docPath
     );
+    const profiledByQName = new Map(
+      profiledFunctions
+        .filter((pf) => path.resolve(pf.filePath) === docPath)
+        .map((pf) => [pf.qualifiedName, pf])
+    );
+    const profiledByName = new Map(
+      profiledFunctions
+        .filter((pf) => path.resolve(pf.filePath) === docPath)
+        .map((pf) => [pf.name, pf])
+    );
+
+    const seenLines = new Set<number>();
 
     for (const fn of functions) {
       if (path.resolve(fn.filePath) !== docPath) {
         continue;
       }
       const line = Math.max(0, fn.range.start.line - 1);
+      seenLines.add(line);
       const col = Math.max(0, fn.range.start.column - 1);
       const range = new vscode.Range(line, col, line, col);
 
       const fnFindings = fileFindings.filter((f) => f.functionName === fn.qualifiedName);
-      const hasConfirmed = fnFindings.some((f) => f.runtimeMetrics?.confirmedBottleneck);
-      const tag = hasConfirmed ? 'Profiler Confirmed' : 'Static Estimate';
+      const profiledMatch = profiledByQName.get(fn.qualifiedName) ?? profiledByName.get(fn.name);
+      const hasConfirmed =
+        Boolean(profiledMatch?.confirmedBottleneck) ||
+        fnFindings.some((f) => f.runtimeMetrics?.confirmedBottleneck);
+
+      const tag = hasConfirmed
+        ? 'Profiler Confirmed'
+        : profiledMatch
+          ? 'Profiled + Static'
+          : 'Static Estimate';
+
       const parts = [`Est. ${fn.estimatedTimeComplexity}`];
+      if (profiledMatch) {
+        parts.push(
+          `Measured ${profiledMatch.totalTimeMs.toFixed(1)} ms (${profiledMatch.cpuPercent}% CPU)`
+        );
+      }
       if (fn.maxLoopDepth > 0) {
         parts.push(`Depth ${fn.maxLoopDepth}`);
       }
@@ -42,11 +70,33 @@ export class CostLensCodeLensProvider implements vscode.CodeLensProvider {
         parts.push(`${fnFindings.length} finding(s)`);
       }
 
+      const usePostReport = snapshot.profilingStatus === 'completed';
       lenses.push(
         new vscode.CodeLens(range, {
           title: `CostLens: ${parts.join(' | ')} [${tag}]`,
-          command: 'costlens.generatePreReport',
-          tooltip: 'Open CostLens Pre-Execution Cost Report',
+          command: usePostReport ? 'costlens.generatePostReport' : 'costlens.generatePreReport',
+          tooltip: usePostReport
+            ? 'Open CostLens Post-Execution Cost Report'
+            : 'Open CostLens Pre-Execution Cost Report',
+        })
+      );
+    }
+
+    // Surface runtime-only confirmed hotspots for functions not in static analysis summary
+    for (const pf of profiledFunctions) {
+      if (path.resolve(pf.filePath) !== docPath || !pf.confirmedBottleneck) {
+        continue;
+      }
+      const line = Math.max(0, pf.range.start.line - 1);
+      if (seenLines.has(line)) {
+        continue;
+      }
+      const col = Math.max(0, pf.range.start.column - 1);
+      lenses.push(
+        new vscode.CodeLens(new vscode.Range(line, col, line, col), {
+          title: `CostLens: Measured ${pf.totalTimeMs.toFixed(1)} ms (${pf.cpuPercent}% CPU) [Profiler Confirmed]`,
+          command: 'costlens.generatePostReport',
+          tooltip: 'Open CostLens Post-Execution Cost Report',
         })
       );
     }

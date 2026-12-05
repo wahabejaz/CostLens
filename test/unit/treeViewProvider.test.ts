@@ -1,6 +1,6 @@
 import * as assert from 'assert';
 import Module = require('module');
-import { CostFinding, ProjectScanSummary, StaticAnalysisSummary } from '../../src/core/findings';
+import { CostFinding, ProjectScanSummary, RuntimeProfilingSummary, StaticAnalysisSummary } from '../../src/core/findings';
 import { WorkspaceStateStore } from '../../src/utils/workspaceState';
 
 const registeredCommands = new Map<string, (...args: unknown[]) => unknown>();
@@ -280,7 +280,7 @@ describe('VS Code Providers & Extension Activation', () => {
     diagProvider.dispose();
   });
 
-  it('activates extension and registers all Phase 1 and Phase 2 commands', () => {
+  it('activates extension and registers all Phase 1, Phase 2, and Phase 3 commands', () => {
     registeredCommands.clear();
     registeredTreeViews.clear();
 
@@ -292,9 +292,168 @@ describe('VS Code Providers & Extension Activation', () => {
     assert.ok(registeredCommands.has('costlens.scanProject'));
     assert.ok(registeredCommands.has('costlens.analyzeProject'));
     assert.ok(registeredCommands.has('costlens.generatePreReport'));
+    assert.ok(registeredCommands.has('costlens.profileProject'));
+    assert.ok(registeredCommands.has('costlens.generatePostReport'));
     assert.ok(registeredCommands.has('costlens.refreshDashboard'));
     assert.ok(registeredCommands.has('costlens.clearResults'));
     assert.ok(registeredCommands.has('costlens.openSettings'));
     assert.ok(registeredCommands.has('costlens.openFileLocation'));
+  });
+
+  it('distinguishes profiler-confirmed bottlenecks in Dashboard, Diagnostics, CodeLens, Hover, and CodeActions', () => {
+    const store = new WorkspaceStateStore();
+    const dashboard = new DashboardTreeProvider(store);
+    const findingsProvider = new FindingsTreeProvider(store);
+    const diagProvider = new CostLensDiagnosticsProvider(store);
+    const lensProvider = new CostLensCodeLensProvider(store);
+    const hoverProvider = new CostLensHoverProvider(store);
+    const actionProvider = new CostLensCodeActionProvider();
+
+    const filePath = require('path').resolve('/demo/app.py');
+    const env = {
+      os: 'Linux',
+      runtimeOrCompilerVersion: 'Python 3.12.0',
+      inputDescription: 'app.py --n 100',
+      profilerTool: 'cProfile+tracemalloc',
+      toolVersion: 'Python 3.12.0 stdlib',
+      limitations: [],
+    };
+
+    const confirmedFinding: CostFinding = {
+      id: 'f-conf',
+      language: 'python',
+      filePath,
+      relativePath: 'app.py',
+      functionName: 'hot_fn',
+      range: { start: { line: 5, column: 1 }, end: { line: 10, column: 1 } },
+      category: 'nested-loop',
+      severity: 'high',
+      sourceTool: 'python-ast',
+      title: 'Nested loop',
+      explanation: 'Quadratic loop.',
+      rationale: 'O(n^2).',
+      suggestedImprovement: 'Use a set.',
+      staticMetrics: {
+        isEstimate: true,
+        timeComplexity: 'O(n^2)',
+        confidence: 'medium',
+        confidenceReason: 'Loop depth 2',
+      },
+      runtimeMetrics: {
+        confirmedBottleneck: true,
+        selfTimeMs: 88.5,
+        totalTimeMs: 88.5,
+        cpuPercent: 75,
+        allocatedBytes: 262144,
+        callCount: 1,
+        environment: env,
+      },
+      correlation: {
+        status: 'confirmed',
+        explanation: 'Confirmed at runtime.',
+      },
+    };
+
+    const profilingSummary: RuntimeProfilingSummary = {
+      profiledAt: '2026-12-05T00:00:00.000Z',
+      durationMs: 110,
+      entryFile: filePath,
+      entryRelativePath: 'app.py',
+      profilerMode: 'auto',
+      totalRunTimeMs: 118,
+      peakMemoryBytes: 2 * 1024 * 1024,
+      confirmedBottlenecksCount: 1,
+      runtimeOnlyCount: 0,
+      functions: [
+        {
+          language: 'python',
+          filePath,
+          relativePath: 'app.py',
+          name: 'hot_fn',
+          qualifiedName: 'hot_fn',
+          range: { start: { line: 4, column: 1 }, end: { line: 10, column: 1 } },
+          selfTimeMs: 88.5,
+          totalTimeMs: 88.5,
+          cpuPercent: 75,
+          allocatedBytes: 262144,
+          callCount: 1,
+          confirmedBottleneck: true,
+          sourceProfiler: 'cProfile+tracemalloc',
+        },
+      ],
+      environment: env,
+      limitations: [],
+    };
+
+    store.setAnalysisResult(
+      {
+        analyzedAt: '2026-12-05T00:00:00.000Z',
+        durationMs: 15,
+        filesAnalyzed: 1,
+        functionsAnalyzed: 1,
+        classesFound: 0,
+        complexityDistribution: { 'O(n^2) / Quadratic': 1 },
+        highPriorityCount: 1,
+        cpuConcernsCount: 1,
+        memoryConcernsCount: 0,
+        optimizationOpportunitiesCount: 1,
+        functions: [
+          {
+            language: 'python',
+            filePath,
+            relativePath: 'app.py',
+            name: 'hot_fn',
+            qualifiedName: 'hot_fn',
+            range: { start: { line: 4, column: 1 }, end: { line: 10, column: 1 } },
+            loopCount: 2,
+            maxLoopDepth: 2,
+            conditionalCount: 0,
+            callCount: 0,
+            isRecursive: false,
+            estimatedTimeComplexity: 'O(n^2)',
+            estimatedSpaceComplexity: 'O(1)',
+            confidence: 'medium',
+            confidenceReason: 'Loop depth 2',
+          },
+        ],
+        parseErrors: [],
+        limitations: [],
+      },
+      [confirmedFinding]
+    );
+    store.setProfilingResult(profilingSummary, [confirmedFinding]);
+
+    const dashItems = dashboard.getChildren();
+    assert.ok(dashItems.some((i) => i.label === 'Measured Run Time'));
+    assert.strictEqual(dashItems.find((i) => i.label === 'Confirmed Bottlenecks')?.description, '1 (0 runtime-only)');
+
+    const groups = findingsProvider.getChildren();
+    assert.strictEqual(groups[0].label, 'Runtime-Confirmed Bottlenecks');
+
+    const diags = diagnosticsByUri.get(filePath) as Array<{ source: string; message: string }>;
+    assert.strictEqual(diags[0].source, 'CostLens (Profiler Confirmed)');
+    assert.ok(diags[0].message.includes('[Profiler Confirmed]'));
+    assert.ok(diags[0].message.includes('88.5 ms'));
+
+    const mockDoc = { uri: { fsPath: filePath } } as unknown as Parameters<typeof lensProvider.provideCodeLenses>[0];
+    const lenses = lensProvider.provideCodeLenses(mockDoc);
+    assert.ok((lenses[0].command?.title ?? '').includes('Profiler Confirmed'));
+    assert.strictEqual(lenses[0].command?.command, 'costlens.generatePostReport');
+
+    const hover = hoverProvider.provideHover(mockDoc, new vscodeMock.Position(6, 0) as never);
+    assert.ok(hover);
+    const hoverMd = (hover.contents as unknown as { value: string }).value;
+    assert.ok(hoverMd.includes('Static Estimates (No Code Executed)'));
+    assert.ok(hoverMd.includes('Measured Runtime Metrics'));
+
+    const actions = actionProvider.provideCodeActions(
+      mockDoc,
+      new vscodeMock.Range(new vscodeMock.Position(5, 0), new vscodeMock.Position(6, 0)) as never,
+      { diagnostics: diags as never } as never
+    );
+    assert.strictEqual(actions.length, 3);
+    assert.ok(actions.some((a) => a.title.includes('Post-Execution Cost Report')));
+
+    diagProvider.dispose();
   });
 });

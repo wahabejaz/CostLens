@@ -1,7 +1,18 @@
 import * as assert from 'assert';
-import { CostFinding, ProjectScanSummary, StaticAnalysisSummary } from '../../src/core/findings';
-import { renderPreExecutionReportHtml } from '../../src/reporting/htmlExporter';
-import { buildPreExecutionReport } from '../../src/reporting/reportBuilder';
+import {
+  CostFinding,
+  ProjectScanSummary,
+  RuntimeProfilingSummary,
+  StaticAnalysisSummary,
+} from '../../src/core/findings';
+import {
+  renderPostExecutionReportHtml,
+  renderPreExecutionReportHtml,
+} from '../../src/reporting/htmlExporter';
+import {
+  buildPostExecutionReport,
+  buildPreExecutionReport,
+} from '../../src/reporting/reportBuilder';
 
 describe('Pre-Execution Cost Report (Phase 2)', () => {
   it('builds Pre-Execution Report labeled as static estimate and escapes HTML safely', () => {
@@ -98,5 +109,119 @@ describe('Pre-Execution Cost Report (Phase 2)', () => {
     assert.ok(html.includes('slow_fn'));
     assert.strictEqual(html.includes('<script>alert(1)</script>'), false);
     assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+  });
+
+  it('builds Post-Execution Report (Report B) with environment metadata and HTML escaping', () => {
+    const scanSummary: ProjectScanSummary = {
+      projectName: 'DemoApp',
+      rootPath: '/demo',
+      languageMode: 'python',
+      scannedAt: '2026-12-05T00:00:00.000Z',
+      durationMs: 15,
+      totalFilesScanned: 1,
+      totalLinesOfCode: 50,
+      pythonFileCount: 1,
+      cppFileCount: 0,
+      files: [],
+      detectedConfigs: [],
+      dependencies: [],
+      skippedFiles: [],
+      excludedCount: 0,
+      cancelled: false,
+    };
+
+    const environment = {
+      os: 'Windows 11 <x64>',
+      runtimeOrCompilerVersion: 'Python 3.12.0',
+      inputDescription: 'app.py --n 100',
+      profilerTool: 'cProfile+tracemalloc',
+      toolVersion: 'Python 3.12.0 stdlib',
+      limitations: ['tracemalloc tracks Python allocations only.'],
+    };
+
+    const profilingSummary: RuntimeProfilingSummary = {
+      profiledAt: '2026-12-05T00:05:00.000Z',
+      durationMs: 180,
+      entryFile: '/demo/app.py',
+      entryRelativePath: 'app.py',
+      profilerMode: 'auto',
+      totalRunTimeMs: 120.5,
+      peakMemoryBytes: 2 * 1024 * 1024,
+      confirmedBottlenecksCount: 1,
+      runtimeOnlyCount: 0,
+      functions: [
+        {
+          language: 'python',
+          filePath: '/demo/app.py',
+          relativePath: 'app.py',
+          name: 'slow_fn',
+          qualifiedName: 'slow_fn',
+          range: { start: { line: 4, column: 1 }, end: { line: 9, column: 1 } },
+          selfTimeMs: 95.0,
+          totalTimeMs: 95.0,
+          cpuPercent: 78.8,
+          allocatedBytes: 1024 * 512,
+          callCount: 10,
+          confirmedBottleneck: true,
+          sourceProfiler: 'cProfile+tracemalloc',
+        },
+      ],
+      environment,
+      limitations: ['Scalene not installed; fell back to cProfile+tracemalloc.'],
+    };
+
+    const findings: CostFinding[] = [
+      {
+        id: 'f-1',
+        language: 'python',
+        filePath: '/demo/app.py',
+        relativePath: 'app.py',
+        functionName: 'slow_fn',
+        range: { start: { line: 4, column: 1 }, end: { line: 9, column: 1 } },
+        category: 'nested-loop',
+        severity: 'high',
+        sourceTool: 'python-ast',
+        title: 'Nested loop',
+        explanation: 'Loop depth 2.',
+        rationale: 'O(n^2).',
+        suggestedImprovement: 'Use a set.',
+        staticMetrics: {
+          isEstimate: true,
+          timeComplexity: 'O(n^2)',
+          confidence: 'medium',
+          confidenceReason: 'Loop depth 2',
+        },
+        runtimeMetrics: {
+          confirmedBottleneck: true,
+          selfTimeMs: 95.0,
+          totalTimeMs: 95.0,
+          cpuPercent: 78.8,
+          allocatedBytes: 1024 * 512,
+          callCount: 10,
+          environment,
+        },
+        correlation: {
+          status: 'confirmed',
+          explanation: 'Confirmed at runtime: 95.00 ms (78.8% CPU).',
+        },
+      },
+    ];
+
+    const report = buildPostExecutionReport({
+      scanSummary,
+      profilingSummary,
+      findings,
+    });
+
+    assert.strictEqual(report.reportType, 'post-execution');
+    assert.ok(report.label.includes('Measured Runtime Profile'));
+    assert.strictEqual(report.confirmedBottlenecks.length, 1);
+    assert.strictEqual(report.correlationSummary.confirmedCount, 1);
+
+    const html = renderPostExecutionReportHtml(report, { includeExportButton: false });
+    assert.ok(html.includes('Post-Execution Cost Report'));
+    assert.ok(html.includes('cProfile+tracemalloc'));
+    assert.ok(html.includes('Windows 11 &lt;x64&gt;'));
+    assert.ok(html.includes('95.00 ms'));
   });
 });

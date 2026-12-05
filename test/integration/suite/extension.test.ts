@@ -10,6 +10,10 @@ suite('CostLens Extension Integration Suite', () => {
 
     const commands = await vscode.commands.getCommands(true);
     assert.ok(commands.includes('costlens.scanProject'), 'costlens.scanProject should be registered');
+    assert.ok(commands.includes('costlens.analyzeProject'), 'costlens.analyzeProject should be registered');
+    assert.ok(commands.includes('costlens.generatePreReport'), 'costlens.generatePreReport should be registered');
+    assert.ok(commands.includes('costlens.profileProject'), 'costlens.profileProject should be registered');
+    assert.ok(commands.includes('costlens.generatePostReport'), 'costlens.generatePostReport should be registered');
     assert.ok(commands.includes('costlens.refreshDashboard'), 'costlens.refreshDashboard should be registered');
     assert.ok(commands.includes('costlens.clearResults'), 'costlens.clearResults should be registered');
     assert.ok(commands.includes('costlens.openSettings'), 'costlens.openSettings should be registered');

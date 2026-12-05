@@ -51,6 +51,7 @@ export class CostLensHoverProvider implements vscode.HoverProvider {
       md.appendMarkdown(`${f.explanation}\n\n`);
 
       if (f.staticMetrics) {
+        md.appendMarkdown(`#### Static Estimates (No Code Executed)\n`);
         if (f.staticMetrics.timeComplexity) {
           md.appendMarkdown(`- **Estimated Time Complexity:** \`${f.staticMetrics.timeComplexity}\`\n`);
         }
@@ -67,6 +68,37 @@ export class CostLensHoverProvider implements vscode.HoverProvider {
         }
         md.appendMarkdown(
           `- **Confidence:** \`${f.staticMetrics.confidence}\` — ${f.staticMetrics.confidenceReason}\n`
+        );
+      }
+
+      if (f.runtimeMetrics) {
+        const rm = f.runtimeMetrics;
+        md.appendMarkdown(`\n#### Measured Runtime Metrics (${rm.environment.profilerTool})\n`);
+        if (rm.totalTimeMs !== undefined) {
+          md.appendMarkdown(`- **Total Time:** ${rm.totalTimeMs.toFixed(2)} ms`);
+          if (rm.selfTimeMs !== undefined) {
+            md.appendMarkdown(` (Self: ${rm.selfTimeMs.toFixed(2)} ms)`);
+          }
+          md.appendMarkdown(`\n`);
+        }
+        if (rm.cpuPercent !== undefined) {
+          md.appendMarkdown(`- **CPU Share:** ${rm.cpuPercent}%\n`);
+        }
+        if (rm.allocatedBytes !== undefined) {
+          const mb = (rm.allocatedBytes / (1024 * 1024)).toFixed(2);
+          md.appendMarkdown(`- **Allocated Memory:** ${mb} MiB (${rm.allocatedBytes.toLocaleString()} bytes)\n`);
+        }
+        if (rm.callCount !== undefined) {
+          md.appendMarkdown(`- **Call Count:** ${rm.callCount.toLocaleString()}\n`);
+        }
+        md.appendMarkdown(
+          `- **Environment:** ${rm.environment.os} | ${rm.environment.runtimeOrCompilerVersion} | Input: \`${rm.environment.inputDescription}\`\n`
+        );
+      }
+
+      if (f.correlation) {
+        md.appendMarkdown(
+          `\n**Correlation (\`${f.correlation.status}\`):** ${f.correlation.explanation}\n`
         );
       }
 
