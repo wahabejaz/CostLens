@@ -268,8 +268,65 @@ async function runBuiltinProfiler(options: {
   }
 }
 
+function cleanCliDetail(raw: string): string {
+  // Strip ANSI CSI sequences emitted by Rich/click before recording diagnostic text
+  return raw.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').trim();
+}
+
+export function isScaleneV1(version?: string): boolean {
+  if (!version) {
+    return false;
+  }
+  const major = Number.parseInt(version.trim().split('.')[0] ?? '', 10);
+  return Number.isFinite(major) && major > 0 && major < 2;
+}
+
+/**
+ * Builds the argv array for invoking Scalene via `python -m scalene` without
+ * shell interpolation, preserving spaces/long paths in `entryFile` and `args`.
+ */
+export function buildScaleneCliArgs(options: {
+  scalenePython: PythonCommandSpec;
+  scaleneVersion?: string;
+  outfile: string;
+  rootPath: string;
+  entryFile: string;
+  args: readonly string[];
+  windows?: boolean;
+}): string[] {
+  const win = options.windows ?? isWindows();
+  const baseArgs = [...options.scalenePython.prefixArgs, '-m', 'scalene'];
+
+  if (isScaleneV1(options.scaleneVersion)) {
+    return [
+      ...baseArgs,
+      '--cli',
+      '--json',
+      '--outfile',
+      options.outfile,
+      ...(win ? ['--cpu-only'] : []),
+      options.entryFile,
+      ...(options.args.length > 0 ? ['---', ...options.args] : []),
+    ];
+  }
+
+  // Scalene 2.x+ requires the `run` subcommand and `---` after the script path for target args
+  return [
+    ...baseArgs,
+    'run',
+    '--outfile',
+    options.outfile,
+    ...(win ? ['--cpu-only'] : []),
+    '--program-path',
+    options.rootPath,
+    options.entryFile,
+    ...(options.args.length > 0 ? ['---', ...options.args] : []),
+  ];
+}
+
 async function tryRunScalene(options: {
   scalenePython: PythonCommandSpec;
+  scaleneVersion?: string;
   rootPath: string;
   entryFile: string;
   args: readonly string[];
@@ -283,19 +340,14 @@ async function tryRunScalene(options: {
   );
 
   try {
-    const cliArgs = [
-      ...options.scalenePython.prefixArgs,
-      '-m',
-      'scalene',
-      '--cli',
-      '--json',
-      '--outfile',
-      tmpFile,
-      ...(isWindows() ? ['--cpu-only'] : []),
-      '--',
-      options.entryFile,
-      ...options.args,
-    ];
+    const cliArgs = buildScaleneCliArgs({
+      scalenePython: options.scalenePython,
+      scaleneVersion: options.scaleneVersion,
+      outfile: tmpFile,
+      rootPath: options.rootPath,
+      entryFile: options.entryFile,
+      args: options.args,
+    });
 
     const res = await runProcess(options.scalenePython.command, cliArgs, {
       cwd: options.rootPath,
@@ -312,7 +364,10 @@ async function tryRunScalene(options: {
       throw new Error('Python runtime profiling was cancelled.');
     }
     if (!fs.existsSync(tmpFile)) {
-      const detail = res.stderr.trim() || res.stdout.trim() || `exit code ${res.exitCode}`;
+      const detail =
+        cleanCliDetail(res.stderr) ||
+        cleanCliDetail(res.stdout) ||
+        `exit code ${res.exitCode}`;
       return { ok: false, reason: `Scalene did not produce JSON output (${detail}).` };
     }
 
@@ -438,9 +493,11 @@ export async function runPythonRuntimeProfiler(
 
   if (mode !== 'builtin' && options.toolchain.scalene.available) {
     const scalenePython = options.toolchain.scalene.python ?? python;
+    const resolvedRoot = await fs.promises.realpath(path.resolve(options.rootPath));
     const attempt = await tryRunScalene({
       scalenePython,
-      rootPath: options.rootPath,
+      scaleneVersion: options.toolchain.scalene.version,
+      rootPath: resolvedRoot,
       entryFile: safeEntry,
       args,
       timeoutMs,
