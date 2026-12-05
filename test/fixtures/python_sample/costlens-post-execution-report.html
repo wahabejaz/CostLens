@@ -1,0 +1,921 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CostLens Post-Execution Cost Report — python_sample</title>
+  <style>
+    :root {
+      color-scheme: dark light;
+      --bg: #11161d;
+      --card: #1a222d;
+      --border: #2b3748;
+      --text: #e6edf3;
+      --muted: #9aa7b8;
+      --accent: #3fb950;
+    }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 0; padding: 24px; background: var(--bg); color: var(--text); line-height: 1.5; }
+    header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; border-bottom: 1px solid var(--border); padding-bottom: 16px; margin-bottom: 20px; }
+    .tag { display: inline-block; padding: 4px 10px; border-radius: 999px; background: rgba(63,185,80,0.16); color: var(--accent); font-size: 12px; font-weight: 600; margin-bottom: 8px; }
+    h1 { margin: 0 0 4px 0; font-size: 22px; }
+    h2 { margin: 0 0 12px 0; font-size: 16px; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 20px; }
+    .metric { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; }
+    .metric .label { font-size: 12px; color: var(--muted); }
+    .metric .value { font-size: 22px; font-weight: 700; margin-top: 4px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 16px; margin-bottom: 16px; overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; }
+    .env-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 8px; margin: 0; padding: 0; list-style: none; }
+    .env-list li { border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; }
+    .badge { display: inline-block; padding: 2px 7px; border-radius: 4px; font-size: 11px; font-weight: 700; }
+    .badge-critical { background: #6e1414; color: #ffd4d4; }
+    .badge-high { background: #7a3808; color: #ffe0c2; }
+    .badge-medium { background: #5e4b08; color: #fff1b8; }
+    .badge-low { background: #1d3d5c; color: #cfe8ff; }
+    .btn { background: var(--accent); color: #09131d; border: none; padding: 8px 14px; border-radius: 6px; font-weight: 600; cursor: pointer; }
+    code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <div class="tag">Measured Runtime Profile (Post-Execution)</div>
+      <h1>Post-Execution Cost Report — python_sample</h1>
+      <div class="muted">Generated 2026-12-05T16:09:20.436Z &bull; Entrypoint: <code>profile_target.py</code> &bull; Profiler: <code>cProfile+tracemalloc</code></div>
+    </div>
+    
+  </header>
+
+  <section class="grid">
+    <div class="metric"><div class="label">Measured Run Time</div><div class="value">248.06 ms</div></div>
+    <div class="metric"><div class="label">Peak Memory</div><div class="value">355.9 KiB</div></div>
+    <div class="metric"><div class="label">Functions Profiled</div><div class="value">68</div></div>
+    <div class="metric"><div class="label">Confirmed Bottlenecks</div><div class="value">4</div></div>
+    <div class="metric"><div class="label">Low Runtime Impact</div><div class="value">0</div></div>
+    <div class="metric"><div class="label">Unconfirmed (Not Hit)</div><div class="value">3</div></div>
+  </section>
+
+  <section class="card">
+    <h2>Execution Environment &amp; Provenance</h2>
+    <ul class="env-list">
+      <li><div class="muted">Operating System</div><strong>Windows 10 (AMD64)</strong></li>
+      <li><div class="muted">Runtime Version</div><strong>Python 3.12.10</strong></li>
+      <li><div class="muted">Profiler Tool &amp; Version</div><strong>cProfile+tracemalloc (Python 3.12.10 stdlib)</strong></li>
+      <li><div class="muted">Profiled Input</div><code>profile_target.py (no CLI args)</code></li>
+    </ul>
+  </section>
+
+  <section class="card">
+    <h2>Measured Function Profile</h2>
+    <table>
+      <thead>
+        <tr><th>Function</th><th>Location</th><th>Status</th><th>Total Time</th><th>Self Time</th><th>CPU %</th><th>Allocated Memory</th><th>Calls</th><th>Profiler</th></tr>
+      </thead>
+      <tbody><tr>
+              <td><code>&lt;built-in method builtins.exec&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-critical">CONFIRMED</span></td>
+              <td>225.68 ms</td>
+              <td>0.05 ms</td>
+              <td>90.98%</td>
+              <td>0 B</td>
+              <td>3</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;module&gt;</code></td>
+              <td><code>profile_target.py:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>220.54 ms</td>
+              <td>0.18 ms</td>
+              <td>88.91%</td>
+              <td>0 B</td>
+              <td>1</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>run_workload</code></td>
+              <td><code>profile_target.py:14</code></td>
+              <td><span class="badge badge-critical">CONFIRMED</span></td>
+              <td>204.01 ms</td>
+              <td>4.35 ms</td>
+              <td>82.24%</td>
+              <td>4.4 KiB</td>
+              <td>1</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>nested_matrix_sum</code></td>
+              <td><code>algorithms.py:58</code></td>
+              <td><span class="badge badge-critical">CONFIRMED</span></td>
+              <td>152.60 ms</td>
+              <td>152.60 ms</td>
+              <td>61.52%</td>
+              <td>688 B</td>
+              <td>5</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>allocate_and_sum</code></td>
+              <td><code>profile_target.py:5</code></td>
+              <td><span class="badge badge-critical">CONFIRMED</span></td>
+              <td>47.03 ms</td>
+              <td>46.98 ms</td>
+              <td>18.96%</td>
+              <td>675 B</td>
+              <td>1</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;built-in method builtins.compile&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>15.59 ms</td>
+              <td>15.59 ms</td>
+              <td>6.28%</td>
+              <td>0 B</td>
+              <td>2</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;built-in method nt.stat&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>2.79 ms</td>
+              <td>2.79 ms</td>
+              <td>1.12%</td>
+              <td>0 B</td>
+              <td>13</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;built-in method marshal.loads&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>1.64 ms</td>
+              <td>1.64 ms</td>
+              <td>0.66%</td>
+              <td>0 B</td>
+              <td>1</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;built-in method builtins.eval&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>1.54 ms</td>
+              <td>1.53 ms</td>
+              <td>0.62%</td>
+              <td>0 B</td>
+              <td>1</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;built-in method _io.open_code&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>1.12 ms</td>
+              <td>1.12 ms</td>
+              <td>0.45%</td>
+              <td>0 B</td>
+              <td>6</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;method &#39;rstrip&#39; of &#39;str&#39; objects&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.92 ms</td>
+              <td>0.92 ms</td>
+              <td>0.37%</td>
+              <td>0 B</td>
+              <td>79</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;method &#39;endswith&#39; of &#39;str&#39; objects&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.71 ms</td>
+              <td>0.71 ms</td>
+              <td>0.29%</td>
+              <td>0 B</td>
+              <td>88</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;method &#39;read&#39; of &#39;_io.BufferedReader&#39; objects&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.66 ms</td>
+              <td>0.66 ms</td>
+              <td>0.26%</td>
+              <td>0 B</td>
+              <td>6</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;method &#39;join&#39; of &#39;str&#39; objects&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.57 ms</td>
+              <td>0.55 ms</td>
+              <td>0.23%</td>
+              <td>0 B</td>
+              <td>31</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;method &#39;append&#39; of &#39;list&#39; objects&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.45 ms</td>
+              <td>0.45 ms</td>
+              <td>0.18%</td>
+              <td>0 B</td>
+              <td>34</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;method &#39;startswith&#39; of &#39;str&#39; objects&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.42 ms</td>
+              <td>0.42 ms</td>
+              <td>0.17%</td>
+              <td>0 B</td>
+              <td>62</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;module&gt;</code></td>
+              <td><code>algorithms.py:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.29 ms</td>
+              <td>0.19 ms</td>
+              <td>0.12%</td>
+              <td>0 B</td>
+              <td>1</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;built-in method builtins.len&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.21 ms</td>
+              <td>0.21 ms</td>
+              <td>0.08%</td>
+              <td>0 B</td>
+              <td>66</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;built-in method nt.listdir&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.15 ms</td>
+              <td>0.15 ms</td>
+              <td>0.06%</td>
+              <td>0 B</td>
+              <td>1</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;built-in method builtins.max&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.14 ms</td>
+              <td>0.04 ms</td>
+              <td>0.06%</td>
+              <td>0 B</td>
+              <td>5</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;method &#39;rpartition&#39; of &#39;str&#39; objects&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.14 ms</td>
+              <td>0.14 ms</td>
+              <td>0.06%</td>
+              <td>0 B</td>
+              <td>14</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;method &#39;lower&#39; of &#39;str&#39; objects&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.12 ms</td>
+              <td>0.12 ms</td>
+              <td>0.05%</td>
+              <td>0 B</td>
+              <td>8</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;built-in method nt._path_splitroot&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.08 ms</td>
+              <td>0.08 ms</td>
+              <td>0.03%</td>
+              <td>0 B</td>
+              <td>3</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;method &#39;__exit__&#39; of &#39;_io._IOBase&#39; objects&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.08 ms</td>
+              <td>0.08 ms</td>
+              <td>0.03%</td>
+              <td>0 B</td>
+              <td>4</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;method &#39;partition&#39; of &#39;str&#39; objects&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.08 ms</td>
+              <td>0.08 ms</td>
+              <td>0.03%</td>
+              <td>0 B</td>
+              <td>4</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;method &#39;add&#39; of &#39;set&#39; objects&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.08 ms</td>
+              <td>0.08 ms</td>
+              <td>0.03%</td>
+              <td>0 B</td>
+              <td>7</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;method &#39;seek&#39; of &#39;_io.BufferedReader&#39; objects&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.08 ms</td>
+              <td>0.08 ms</td>
+              <td>0.03%</td>
+              <td>0 B</td>
+              <td>4</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;method &#39;disable&#39; of &#39;_lsprof.Profiler&#39; objects&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.07 ms</td>
+              <td>0.07 ms</td>
+              <td>0.03%</td>
+              <td>0 B</td>
+              <td>1</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;method &#39;replace&#39; of &#39;str&#39; objects&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.07 ms</td>
+              <td>0.07 ms</td>
+              <td>0.03%</td>
+              <td>0 B</td>
+              <td>6</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;built-in method builtins.getattr&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.07 ms</td>
+              <td>0.07 ms</td>
+              <td>0.03%</td>
+              <td>0 B</td>
+              <td>29</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;built-in method builtins.hasattr&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.06 ms</td>
+              <td>0.06 ms</td>
+              <td>0.03%</td>
+              <td>0 B</td>
+              <td>7</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;built-in method builtins.sum&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.05 ms</td>
+              <td>0.05 ms</td>
+              <td>0.02%</td>
+              <td>0 B</td>
+              <td>1</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;method &#39;isidentifier&#39; of &#39;str&#39; objects&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.04 ms</td>
+              <td>0.04 ms</td>
+              <td>0.02%</td>
+              <td>0 B</td>
+              <td>4</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;method &#39;rfind&#39; of &#39;str&#39; objects&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.04 ms</td>
+              <td>0.04 ms</td>
+              <td>0.02%</td>
+              <td>0 B</td>
+              <td>8</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;built-in method sys.intern&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.04 ms</td>
+              <td>0.04 ms</td>
+              <td>0.02%</td>
+              <td>0 B</td>
+              <td>4</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;method &#39;tell&#39; of &#39;_io.BufferedReader&#39; objects&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.04 ms</td>
+              <td>0.04 ms</td>
+              <td>0.02%</td>
+              <td>0 B</td>
+              <td>3</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>fast_helper</code></td>
+              <td><code>profile_target.py:10</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.04 ms</td>
+              <td>0.02 ms</td>
+              <td>0.01%</td>
+              <td>472 B</td>
+              <td>1</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;method &#39;extend&#39; of &#39;list&#39; objects&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.04 ms</td>
+              <td>0.03 ms</td>
+              <td>0.01%</td>
+              <td>0 B</td>
+              <td>3</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;method &#39;popitem&#39; of &#39;dict&#39; objects&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.03 ms</td>
+              <td>0.03 ms</td>
+              <td>0.01%</td>
+              <td>0 B</td>
+              <td>2</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;method &#39;update&#39; of &#39;dict&#39; objects&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.03 ms</td>
+              <td>0.03 ms</td>
+              <td>0.01%</td>
+              <td>0 B</td>
+              <td>3</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;built-in method _thread.allocate_lock&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.03 ms</td>
+              <td>0.03 ms</td>
+              <td>0.01%</td>
+              <td>0 B</td>
+              <td>2</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;method &#39;get&#39; of &#39;dict&#39; objects&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.03 ms</td>
+              <td>0.03 ms</td>
+              <td>0.01%</td>
+              <td>0 B</td>
+              <td>6</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;built-in method nt._getfullpathname&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.02 ms</td>
+              <td>0.02 ms</td>
+              <td>0.01%</td>
+              <td>0 B</td>
+              <td>1</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;built-in method sys._getframemodulename&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.02 ms</td>
+              <td>0.02 ms</td>
+              <td>0.01%</td>
+              <td>0 B</td>
+              <td>1</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;built-in method _thread.get_ident&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.02 ms</td>
+              <td>0.02 ms</td>
+              <td>0.01%</td>
+              <td>0 B</td>
+              <td>4</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;method &#39;__contains__&#39; of &#39;frozenset&#39; objects&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.02 ms</td>
+              <td>0.02 ms</td>
+              <td>0.01%</td>
+              <td>0 B</td>
+              <td>4</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;method &#39;split&#39; of &#39;str&#39; objects&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.02 ms</td>
+              <td>0.02 ms</td>
+              <td>0.01%</td>
+              <td>0 B</td>
+              <td>1</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;method &#39;pop&#39; of &#39;dict&#39; objects&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.02 ms</td>
+              <td>0.02 ms</td>
+              <td>0.01%</td>
+              <td>0 B</td>
+              <td>2</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;method &#39;__exit__&#39; of &#39;_thread.RLock&#39; objects&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.02 ms</td>
+              <td>0.02 ms</td>
+              <td>0.01%</td>
+              <td>0 B</td>
+              <td>4</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>linear_search</code></td>
+              <td><code>algorithms.py:4</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.02 ms</td>
+              <td>0.02 ms</td>
+              <td>0.01%</td>
+              <td>576 B</td>
+              <td>1</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;built-in method builtins.print&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.02 ms</td>
+              <td>0.02 ms</td>
+              <td>0.01%</td>
+              <td>0 B</td>
+              <td>1</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;built-in method from_bytes&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.02 ms</td>
+              <td>0.02 ms</td>
+              <td>0.01%</td>
+              <td>0 B</td>
+              <td>3</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;built-in method nt._path_normpath&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.02 ms</td>
+              <td>0.02 ms</td>
+              <td>0.01%</td>
+              <td>0 B</td>
+              <td>1</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;built-in method __new__ of type object at 0x00007FFB3FB598F0&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.02 ms</td>
+              <td>0.02 ms</td>
+              <td>0.01%</td>
+              <td>0 B</td>
+              <td>2</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;method &#39;remove&#39; of &#39;list&#39; objects&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.01 ms</td>
+              <td>0.01 ms</td>
+              <td>0.01%</td>
+              <td>0 B</td>
+              <td>2</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;method &#39;rfind&#39; of &#39;bytes&#39; objects&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.01 ms</td>
+              <td>0.01 ms</td>
+              <td>0.01%</td>
+              <td>0 B</td>
+              <td>1</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;built-in method builtins.isinstance&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.01 ms</td>
+              <td>0.01 ms</td>
+              <td>0%</td>
+              <td>0 B</td>
+              <td>26</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;method &#39;pop&#39; of &#39;list&#39; objects&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.01 ms</td>
+              <td>0.01 ms</td>
+              <td>0%</td>
+              <td>0 B</td>
+              <td>2</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;built-in method builtins.setattr&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.01 ms</td>
+              <td>0.01 ms</td>
+              <td>0%</td>
+              <td>0 B</td>
+              <td>12</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;built-in method _imp.is_builtin&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.01 ms</td>
+              <td>0.01 ms</td>
+              <td>0%</td>
+              <td>0 B</td>
+              <td>2</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;method &#39;copy&#39; of &#39;dict&#39; objects&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.01 ms</td>
+              <td>0.01 ms</td>
+              <td>0%</td>
+              <td>0 B</td>
+              <td>1</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;built-in method _imp.acquire_lock&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.00 ms</td>
+              <td>0.00 ms</td>
+              <td>0%</td>
+              <td>0 B</td>
+              <td>10</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;built-in method _imp.release_lock&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.00 ms</td>
+              <td>0.00 ms</td>
+              <td>0%</td>
+              <td>0 B</td>
+              <td>10</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;built-in method nt.fspath&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.00 ms</td>
+              <td>0.00 ms</td>
+              <td>0%</td>
+              <td>0 B</td>
+              <td>8</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;built-in method _imp.find_frozen&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.00 ms</td>
+              <td>0.00 ms</td>
+              <td>0%</td>
+              <td>0 B</td>
+              <td>2</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;built-in method _weakref._remove_dead_weakref&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.00 ms</td>
+              <td>0.00 ms</td>
+              <td>0%</td>
+              <td>0 B</td>
+              <td>2</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;built-in method _imp._fix_co_filename&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.00 ms</td>
+              <td>0.00 ms</td>
+              <td>0%</td>
+              <td>0 B</td>
+              <td>1</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr>
+<tr>
+              <td><code>&lt;built-in method builtins.callable&gt;</code></td>
+              <td><code>~:1</code></td>
+              <td><span class="badge badge-low">LOW IMPACT</span></td>
+              <td>0.00 ms</td>
+              <td>0.00 ms</td>
+              <td>0%</td>
+              <td>0 B</td>
+              <td>1</td>
+              <td><code>cProfile+tracemalloc</code></td>
+            </tr></tbody>
+    </table>
+  </section>
+
+  <section class="card">
+    <h2>Confirmed Static Hotspots (1)</h2>
+    <table>
+      <thead><tr><th>Severity &amp; Status</th><th>Location</th><th>Finding &amp; Correlation</th><th>Static Estimate</th><th>Measured Runtime</th><th>Suggested Improvement</th></tr></thead>
+      <tbody><tr>
+        <td><span class="badge badge-high">HIGH</span><div class="muted">confirmed</div></td>
+        <td><code>algorithms.py:60</code><div class="muted">nested_matrix_sum</div></td>
+        <td><strong>Nested loop (depth 2)</strong><div class="muted">Confirmed bottleneck at runtime: 152.60 ms total (61.52% CPU, 5 call(s), 688 B allocated) via cProfile+tracemalloc.</div></td>
+        <td><code>O(n^2) (medium)</code></td>
+        <td><code>Total: 152.60 ms | CPU: 61.52% | Alloc: 688 B | Calls: 5</code></td>
+        <td>Check whether inner lookups can be replaced by a dict/set index, precomputation, or algorithmic reduction.</td>
+      </tr></tbody>
+    </table>
+  </section>
+
+  <section class="card">
+    <h2>Runtime-Only Bottlenecks (3)</h2>
+    <table>
+      <thead><tr><th>Severity &amp; Status</th><th>Location</th><th>Finding &amp; Correlation</th><th>Static Estimate</th><th>Measured Runtime</th><th>Suggested Improvement</th></tr></thead>
+      <tbody><tr>
+        <td><span class="badge badge-critical">CRITICAL</span><div class="muted">runtime-only</div></td>
+        <td><code>~:1</code><div class="muted">&lt;built-in method builtins.exec&gt;</div></td>
+        <td><strong>Runtime-only hotspot in &lt;built-in method builtins.exec&gt; (90.98% CPU, 225.68 ms)</strong><div class="muted">Profiler-confirmed runtime bottleneck with no matching static finding.</div></td>
+        <td><code>None (Runtime-Only)</code></td>
+        <td><code>Total: 225.68 ms | CPU: 90.98% | Alloc: 0 B | Calls: 3</code></td>
+        <td>Inspect callers and hot lines inside this function; reduce invocation frequency, batch work, or cache repeated calls.</td>
+      </tr>
+<tr>
+        <td><span class="badge badge-critical">CRITICAL</span><div class="muted">runtime-only</div></td>
+        <td><code>profile_target.py:14</code><div class="muted">run_workload</div></td>
+        <td><strong>Runtime-only hotspot in run_workload (82.24% CPU, 204.01 ms)</strong><div class="muted">Profiler-confirmed runtime bottleneck with no matching static finding.</div></td>
+        <td><code>None (Runtime-Only)</code></td>
+        <td><code>Total: 204.01 ms | CPU: 82.24% | Alloc: 4.4 KiB | Calls: 1</code></td>
+        <td>Inspect callers and hot lines inside this function; reduce invocation frequency, batch work, or cache repeated calls.</td>
+      </tr>
+<tr>
+        <td><span class="badge badge-high">HIGH</span><div class="muted">runtime-only</div></td>
+        <td><code>profile_target.py:5</code><div class="muted">allocate_and_sum</div></td>
+        <td><strong>Runtime-only hotspot in allocate_and_sum (18.96% CPU, 47.03 ms)</strong><div class="muted">Profiler-confirmed runtime bottleneck with no matching static finding.</div></td>
+        <td><code>None (Runtime-Only)</code></td>
+        <td><code>Total: 47.03 ms | CPU: 18.96% | Alloc: 675 B | Calls: 1</code></td>
+        <td>Inspect callers and hot lines inside this function; reduce invocation frequency, batch work, or cache repeated calls.</td>
+      </tr></tbody>
+    </table>
+  </section>
+
+  <section class="card">
+    <h2>Static Hotspots with Low Runtime Impact (0)</h2>
+    <table>
+      <thead><tr><th>Severity &amp; Status</th><th>Location</th><th>Finding &amp; Correlation</th><th>Static Estimate</th><th>Measured Runtime</th><th>Suggested Improvement</th></tr></thead>
+      <tbody><tr><td colspan="6" class="muted">None in this category.</td></tr></tbody>
+    </table>
+  </section>
+
+  <section class="card">
+    <h2>Unconfirmed Static Hotspots (3)</h2>
+    <table>
+      <thead><tr><th>Severity &amp; Status</th><th>Location</th><th>Finding &amp; Correlation</th><th>Static Estimate</th><th>Measured Runtime</th><th>Suggested Improvement</th></tr></thead>
+      <tbody><tr>
+        <td><span class="badge badge-high">HIGH</span><div class="muted">unconfirmed-hotspot</div></td>
+        <td><code>algorithms.py:27</code><div class="muted">bubble_sort</div></td>
+        <td><strong>Quadratic swap-based sorting pattern (depth 2)</strong><div class="muted">Module participated in the profiled run, but this function was not executed for the given input.</div></td>
+        <td><code>O(n^2) (high)</code></td>
+        <td><code>Not executed</code></td>
+        <td>Use Python&#39;s built-in `sorted()` / `.sort()` (Timsort, O(n log n) in C).</td>
+      </tr>
+<tr>
+        <td><span class="badge badge-high">HIGH</span><div class="muted">unconfirmed-hotspot</div></td>
+        <td><code>algorithms.py:66</code><div class="muted">naive_fib</div></td>
+        <td><strong>Unmemoized branching recursion in `naive_fib`</strong><div class="muted">Module participated in the profiled run, but this function was not executed for the given input.</div></td>
+        <td><code>O(2^n) [estimated branching recursion] (medium)</code></td>
+        <td><code>Not executed</code></td>
+        <td>Add `@functools.lru_cache(maxsize=None)` (or `@functools.cache`) or rewrite iteratively with dynamic programming.</td>
+      </tr>
+<tr>
+        <td><span class="badge badge-medium">MEDIUM</span><div class="muted">unconfirmed-hotspot</div></td>
+        <td><code>algorithms.py:34</code><div class="muted">merge_sort</div></td>
+        <td><strong>Divide-and-conquer recursion with list slicing in `merge_sort`</strong><div class="muted">Module participated in the profiled run, but this function was not executed for the given input.</div></td>
+        <td><code>O(n log n) [estimated divide-and-conquer] (medium)</code></td>
+        <td><code>Not executed</code></td>
+        <td>Pass index bounds `(low, high)` instead of copying slices when memory overhead matters.</td>
+      </tr></tbody>
+    </table>
+  </section>
+
+  <section class="card">
+    <h2>Profiler Limitations &amp; Measurement Notes</h2>
+    <ul><li>Scalene unavailable/failed (Scalene did not produce JSON output (Scalene: error: &#39;C:\Users\abuza\OneDrive\Desktop\CostLens\CostLens\test\fixtures\python_sample\profile_target.py&#39; is not a valid command.
+Did you mean: scalene run --cli --json --outfile C:\Users\abuza\AppData\Local\Temp\costlens-scalene-14288-1796486774242-2e1e6ba8cdc058.json --cpu-only -- C:\Users\abuza\OneDrive\Desktop\CostLens\CostLens\test\fixtures\python_sample\profile_target.py).); fell back to built-in cProfile + tracemalloc.</li><li>cProfile measures Python/C-call execution overhead via deterministic hooks; wall-clock times reflect profiling overhead.</li><li>tracemalloc tracks allocations made through the Python memory allocator only; direct C-extension mallocs are excluded.</li></ul>
+  </section>
+
+  
+</body>
+</html>

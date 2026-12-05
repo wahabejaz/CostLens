@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import {
+  buildScaleneCliArgs,
   parseScaleneJson,
   runPythonRuntimeProfiler,
 } from '../../src/integrations/python/pythonRuntimeProfiler';
@@ -158,6 +159,152 @@ describe('Python Runtime Profiling (Phase 3)', () => {
       );
     } finally {
       await fs.promises.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('constructs Scalene 2.x and 1.x CLI args cleanly without truncating long or spaced paths', () => {
+    const longSpacedRoot =
+      'C:\\Users\\abuza\\OneDrive\\Desktop\\CostLens Workspace With Spaces\\nested_project_folder_long_name';
+    const longSpacedEntry = path.win32.join(
+      longSpacedRoot,
+      'sub module with spaces',
+      'very_long_entrypoint_script_name.py'
+    );
+    const outfile = 'C:\\Temp\\costlens profile output.json';
+    const pySpec = {
+      command: 'py',
+      prefixArgs: ['-3'],
+      displayPath: 'py -3',
+      executablePath: 'C:\\Python312\\python.exe',
+      version: '3.12.0',
+    };
+
+    const argsV2Win = buildScaleneCliArgs({
+      scalenePython: pySpec,
+      scaleneVersion: '2.4.0',
+      outfile,
+      rootPath: longSpacedRoot,
+      entryFile: longSpacedEntry,
+      args: ['--size', '100', '--label', 'two words'],
+      windows: true,
+    });
+
+    assert.deepStrictEqual(argsV2Win, [
+      '-3',
+      '-m',
+      'scalene',
+      'run',
+      '--outfile',
+      outfile,
+      '--cpu-only',
+      '--program-path',
+      longSpacedRoot,
+      longSpacedEntry,
+      '---',
+      '--size',
+      '100',
+      '--label',
+      'two words',
+    ]);
+    assert.strictEqual(argsV2Win.includes('--cli'), false);
+    assert.strictEqual(argsV2Win.includes('--json'), false);
+    assert.strictEqual(argsV2Win.includes('--'), false);
+
+    const argsV2LinuxNoArgs = buildScaleneCliArgs({
+      scalenePython: { ...pySpec, prefixArgs: [] },
+      scaleneVersion: '2.4.0',
+      outfile: '/tmp/out.json',
+      rootPath: '/workspace/my project',
+      entryFile: '/workspace/my project/app main.py',
+      args: [],
+      windows: false,
+    });
+
+    assert.deepStrictEqual(argsV2LinuxNoArgs, [
+      '-m',
+      'scalene',
+      'run',
+      '--outfile',
+      '/tmp/out.json',
+      '--program-path',
+      '/workspace/my project',
+      '/workspace/my project/app main.py',
+    ]);
+
+    const argsV1 = buildScaleneCliArgs({
+      scalenePython: { ...pySpec, prefixArgs: [] },
+      scaleneVersion: '1.5.44',
+      outfile,
+      rootPath: longSpacedRoot,
+      entryFile: longSpacedEntry,
+      args: ['--n', '50'],
+      windows: true,
+    });
+
+    assert.deepStrictEqual(argsV1, [
+      '-m',
+      'scalene',
+      '--cli',
+      '--json',
+      '--outfile',
+      outfile,
+      '--cpu-only',
+      longSpacedEntry,
+      '---',
+      '--n',
+      '50',
+    ]);
+  });
+
+  it('invokes Scalene in auto mode on a spaced path without command-parse errors when Scalene is installed', async function () {
+    this.timeout(20000);
+    const toolchain = await detectPythonToolchain({ rootPath: fixtureRoot });
+    if (!toolchain.python || !toolchain.scalene.available) {
+      this.skip();
+      return;
+    }
+
+    const tmpRoot = await fs.promises.mkdtemp(
+      path.join(os.tmpdir(), 'costlens spaced workspace ')
+    );
+    try {
+      const subDir = path.join(tmpRoot, 'sub dir with spaces');
+      await fs.promises.mkdir(subDir, { recursive: true });
+      const scriptPath = path.join(subDir, 'long spaced profiling script.py');
+      await fs.promises.writeFile(
+        scriptPath,
+        [
+          'import sys',
+          'def compute_sum(limit: int) -> int:',
+          '    return sum(i * i for i in range(limit))',
+          'if __name__ == "__main__":',
+          '    n = int(sys.argv[2]) if len(sys.argv) >= 3 and sys.argv[1] == "--n" else 100',
+          '    print(compute_sum(n))',
+        ].join('\n'),
+        'utf8'
+      );
+
+      const summary = await runPythonRuntimeProfiler({
+        rootPath: tmpRoot,
+        entryFile: scriptPath,
+        args: ['--n', '500'],
+        toolchain,
+        mode: 'auto',
+      });
+
+      assert.strictEqual(
+        summary.limitations.some((l) => l.includes('is not a valid command')),
+        false,
+        `Unexpected Scalene CLI error: ${summary.limitations.join('; ')}`
+      );
+      assert.strictEqual(
+        summary.limitations.some((l) => l.includes('Scalene unavailable/failed')),
+        false,
+        `Scalene should not fail command parsing: ${summary.limitations.join('; ')}`
+      );
+      assert.ok(summary.functions.some((f) => f.qualifiedName === 'compute_sum'));
+    } finally {
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true });
     }
   });
 });
