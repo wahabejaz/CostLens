@@ -5,6 +5,7 @@ import * as path from 'path';
 import { normalizePythonStaticAnalysis } from '../../src/core/costModel';
 import { runPythonStaticAnalyzers } from '../../src/integrations/python/pythonStaticAnalyzer';
 import { detectPythonToolchain } from '../../src/integrations/toolManager';
+import { runProcess } from '../../src/security/processRunner';
 
 describe('Python Static Analysis (Phase 2)', () => {
   const fixtureRoot = path.resolve(__dirname, '../../../test/fixtures/python_sample');
@@ -224,5 +225,62 @@ describe('Python Static Analysis (Phase 2)', () => {
     assert.strictEqual(ccFinding.staticMetrics?.cyclomaticComplexity, 14);
     assert.strictEqual(ccFinding.staticMetrics?.halstead?.vocabulary, 18);
     assert.ok(ccFinding.explanation.includes('NOT direct runtime cost'));
+  });
+
+  it('falls back to system Python for Radon when project .venv lacks Radon', async function () {
+    this.timeout(15000);
+    const baseToolchain = await detectPythonToolchain({ rootPath: fixtureRoot });
+    if (!baseToolchain.python || !baseToolchain.radon.available) {
+      this.skip();
+      return;
+    }
+
+    const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'costlens-venv-fallback-'));
+    try {
+      const venvDir = path.join(tmpDir, '.venv');
+      const createRes = await runProcess(
+        baseToolchain.python.command,
+        [...baseToolchain.python.prefixArgs, '-m', 'venv', '--without-pip', venvDir],
+        { timeoutMs: 10000 }
+      );
+      assert.strictEqual(createRes.exitCode, 0, `venv creation failed: ${createRes.stderr}`);
+
+      const sampleFile = path.join(tmpDir, 'sample.py');
+      await fs.promises.writeFile(
+        sampleFile,
+        'def check(x):\n    if x > 0:\n        return x\n    return -x\n',
+        'utf8'
+      );
+
+      const toolchain = await detectPythonToolchain({ rootPath: tmpDir });
+      assert.ok(toolchain.python);
+      assert.ok(
+        toolchain.python.executablePath.toLowerCase().includes('.venv'),
+        `Expected project .venv as primary Python, got ${toolchain.python.executablePath}`
+      );
+      assert.strictEqual(toolchain.radon.available, true);
+      assert.ok(toolchain.radon.python);
+      assert.notStrictEqual(
+        toolchain.radon.python.executablePath.toLowerCase(),
+        toolchain.python.executablePath.toLowerCase()
+      );
+      assert.ok(toolchain.radon.reason?.includes('fallback Python'));
+
+      const raw = await runPythonStaticAnalyzers({
+        rootPath: tmpDir,
+        filePaths: [sampleFile],
+        toolchain,
+      });
+      const normalized = normalizePythonStaticAnalysis({
+        rootPath: tmpDir,
+        raw,
+        durationMs: 10,
+      });
+
+      assert.strictEqual(normalized.summary.functions[0].cyclomaticComplexity, 2);
+      assert.ok(normalized.summary.functions[0].halstead);
+    } finally {
+      await fs.promises.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

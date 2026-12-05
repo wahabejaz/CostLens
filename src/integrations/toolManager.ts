@@ -7,12 +7,15 @@ export interface PythonCommandSpec {
   command: string;
   prefixArgs: string[];
   displayPath: string;
+  executablePath: string;
   version: string;
 }
 
 export interface ToolProbeStatus {
   available: boolean;
   version?: string;
+  /** Interpreter that provides this tool (may differ from project venv). */
+  python?: PythonCommandSpec;
   installHint?: string;
   reason?: string;
 }
@@ -31,24 +34,64 @@ async function probePythonCandidate(
   try {
     const res = await runProcess(
       command,
-      [...prefixArgs, '-c', 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")'],
+      [
+        ...prefixArgs,
+        '-c',
+        'import json, sys; print(json.dumps({"version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}", "executable": sys.executable}))',
+      ],
       { timeoutMs: Math.min(timeoutMs, 5000) }
     );
     if (res.exitCode !== 0 || res.timedOut) {
       return null;
     }
-    const version = res.stdout.trim();
+    const parsed = JSON.parse(res.stdout.trim()) as { version?: string; executable?: string };
+    const version = parsed.version ?? '';
     if (!/^\d+\.\d+\.\d+/.test(version)) {
       return null;
     }
+    const executablePath = parsed.executable ? path.resolve(parsed.executable) : command;
     return {
       command,
       prefixArgs,
       displayPath: prefixArgs.length > 0 ? `${command} ${prefixArgs.join(' ')}` : command,
+      executablePath,
       version,
     };
   } catch {
     return null;
+  }
+}
+
+async function probeRadonOnInterpreter(
+  python: PythonCommandSpec,
+  timeoutMs: number
+): Promise<{ available: boolean; version?: string; reason?: string }> {
+  try {
+    const radonProbe = await runProcess(
+      python.command,
+      [
+        ...python.prefixArgs,
+        '-c',
+        'import json, radon; print(json.dumps({"version": getattr(radon, "__version__", "unknown")}))',
+      ],
+      { timeoutMs: Math.min(timeoutMs, 5000) }
+    );
+    if (radonProbe.exitCode === 0) {
+      const parsed = JSON.parse(radonProbe.stdout.trim()) as { version?: string };
+      return {
+        available: true,
+        version: parsed.version ?? 'unknown',
+      };
+    }
+    return {
+      available: false,
+      reason: 'Radon package is not installed in this Python environment.',
+    };
+  } catch (err) {
+    return {
+      available: false,
+      reason: err instanceof Error ? err.message : String(err),
+    };
   }
 }
 
@@ -64,8 +107,13 @@ function getLocalVenvCandidates(rootPath: string): string[] {
   return candidates;
 }
 
+function dedupeKeyForExecutable(executablePath: string): string {
+  return isWindows() ? executablePath.toLowerCase() : executablePath;
+}
+
 /**
- * Discovers an available Python 3 interpreter and checks optional static/profiling packages.
+ * Discovers the primary Python 3 interpreter (configured path -> project venv -> system Python)
+ * and resolves optional static analysis tools across fallback interpreters if missing from the venv.
  */
 export async function detectPythonToolchain(options: {
   rootPath: string;
@@ -74,32 +122,38 @@ export async function detectPythonToolchain(options: {
 }): Promise<PythonToolchainStatus> {
   const timeoutMs = options.timeoutMs ?? 15000;
   const limitations: string[] = [];
-  const candidates: Array<{ command: string; prefixArgs: string[] }> = [];
+  const rawCandidates: Array<{ command: string; prefixArgs: string[] }> = [];
 
   if (options.configuredPythonPath && options.configuredPythonPath.trim().length > 0) {
-    candidates.push({ command: options.configuredPythonPath.trim(), prefixArgs: [] });
+    rawCandidates.push({ command: options.configuredPythonPath.trim(), prefixArgs: [] });
   }
 
   for (const venvPython of getLocalVenvCandidates(options.rootPath)) {
     if (fs.existsSync(venvPython)) {
-      candidates.push({ command: venvPython, prefixArgs: [] });
+      rawCandidates.push({ command: venvPython, prefixArgs: [] });
     }
   }
 
   if (isWindows()) {
-    candidates.push({ command: 'python', prefixArgs: [] });
-    candidates.push({ command: 'py', prefixArgs: ['-3'] });
-    candidates.push({ command: 'python3', prefixArgs: [] });
+    rawCandidates.push({ command: 'python', prefixArgs: [] });
+    rawCandidates.push({ command: 'py', prefixArgs: ['-3'] });
+    rawCandidates.push({ command: 'python3', prefixArgs: [] });
   } else {
-    candidates.push({ command: 'python3', prefixArgs: [] });
-    candidates.push({ command: 'python', prefixArgs: [] });
+    rawCandidates.push({ command: 'python3', prefixArgs: [] });
+    rawCandidates.push({ command: 'python', prefixArgs: [] });
   }
 
   let python: PythonCommandSpec | null = null;
-  for (const candidate of candidates) {
-    const found = await probePythonCandidate(candidate.command, candidate.prefixArgs, timeoutMs);
+  let primaryCandidateIndex = -1;
+  for (let i = 0; i < rawCandidates.length; i++) {
+    const found = await probePythonCandidate(
+      rawCandidates[i].command,
+      rawCandidates[i].prefixArgs,
+      timeoutMs
+    );
     if (found) {
       python = found;
+      primaryCandidateIndex = i;
       break;
     }
   }
@@ -126,41 +180,60 @@ export async function detectPythonToolchain(options: {
     );
   }
 
-  // Probe Radon
-  let radonStatus: ToolProbeStatus;
-  try {
-    const radonProbe = await runProcess(
-      python.command,
-      [
-        ...python.prefixArgs,
-        '-c',
-        'import json, radon; print(json.dumps({"version": getattr(radon, "__version__", "unknown")}))',
-      ],
-      { timeoutMs: Math.min(timeoutMs, 5000) }
+  // Probe Radon on primary Python first (fast path)
+  const primaryRadon = await probeRadonOnInterpreter(python, timeoutMs);
+  let radonStatus: ToolProbeStatus | undefined;
+
+  if (primaryRadon.available) {
+    radonStatus = {
+      available: true,
+      version: primaryRadon.version,
+      python,
+    };
+  } else {
+    // Only probe remaining interpreters if primary Python (e.g. project .venv) lacks Radon
+    const remainingCandidates = rawCandidates.slice(primaryCandidateIndex + 1);
+    const probedFallbacks = await Promise.all(
+      remainingCandidates.map((c) => probePythonCandidate(c.command, c.prefixArgs, timeoutMs))
     );
-    if (radonProbe.exitCode === 0) {
-      const parsed = JSON.parse(radonProbe.stdout.trim()) as { version?: string };
-      radonStatus = {
-        available: true,
-        version: parsed.version ?? 'unknown',
-      };
-    } else {
-      radonStatus = {
-        available: false,
-        installHint: `${python.displayPath} -m pip install radon`,
-        reason: 'Radon package is not installed in the active Python environment.',
-      };
-      limitations.push(
-        `Radon is not installed (${radonStatus.installHint}). Cyclomatic complexity and Halstead metrics were skipped; AST static pattern analysis ran normally.`
-      );
+
+    const seen = new Set<string>([dedupeKeyForExecutable(python.executablePath)]);
+    const uniqueFallbacks: PythonCommandSpec[] = [];
+    for (const fb of probedFallbacks) {
+      if (!fb) {
+        continue;
+      }
+      const key = dedupeKeyForExecutable(fb.executablePath);
+      if (!seen.has(key)) {
+        seen.add(key);
+        uniqueFallbacks.push(fb);
+      }
     }
-  } catch (err) {
+
+    for (const fb of uniqueFallbacks) {
+      const probe = await probeRadonOnInterpreter(fb, timeoutMs);
+      if (probe.available) {
+        radonStatus = {
+          available: true,
+          version: probe.version,
+          python: fb,
+          reason: `Resolved from fallback Python (${fb.executablePath}) since not installed in ${python.executablePath}.`,
+        };
+        break;
+      }
+    }
+  }
+
+  if (!radonStatus) {
+    const installHint = `${python.displayPath} -m pip install radon`;
     radonStatus = {
       available: false,
-      installHint: `${python.displayPath} -m pip install radon`,
-      reason: err instanceof Error ? err.message : String(err),
+      installHint,
+      reason: 'Radon package is not installed in any detected Python environment.',
     };
-    limitations.push('Radon availability check failed; cyclomatic complexity and Halstead metrics were skipped.');
+    limitations.push(
+      `Radon is not installed (${installHint}). Cyclomatic complexity and Halstead metrics were skipped; AST static pattern analysis ran normally.`
+    );
   }
 
   return {

@@ -62,8 +62,9 @@ export async function runAnalyzeProjectCommand(
         }
 
         logger.info(
-          `Using Python ${toolchain.python.version} (${toolchain.python.displayPath}); ` +
-            `Radon: ${toolchain.radon.available ? `v${toolchain.radon.version}` : 'not installed'}`
+          `Using Python ${toolchain.python.version} (${toolchain.python.executablePath}); ` +
+            `Radon: ${toolchain.radon.available ? `v${toolchain.radon.version}` : 'not installed'}` +
+            (toolchain.radon.reason ? ` (${toolchain.radon.reason})` : '')
         );
 
         if (!toolchain.radon.available && toolchain.radon.installHint) {
