@@ -1,9 +1,18 @@
 import * as vscode from 'vscode';
-import { showPostExecutionReportWebview, showPreExecutionReportWebview } from '../providers/reportWebview';
-import { buildPostExecutionReport, buildPreExecutionReport } from '../reporting/reportBuilder';
+import {
+  showOptimizationComparisonReportWebview,
+  showPostExecutionReportWebview,
+  showPreExecutionReportWebview,
+} from '../providers/reportWebview';
+import {
+  buildOptimizationComparisonReport,
+  buildPostExecutionReport,
+  buildPreExecutionReport,
+} from '../reporting/reportBuilder';
 import { Logger } from '../utils/logger';
 import { WorkspaceStateStore } from '../utils/workspaceState';
 import { runAnalyzeProjectCommand } from './analyzeProject';
+import { runBenchmarkOptimizationCommand } from './benchmarkOptimization';
 import { runProfileProjectCommand } from './profileProject';
 
 export async function runGeneratePreExecutionReportCommand(
@@ -31,6 +40,7 @@ export async function runGeneratePreExecutionReportCommand(
     analysisSummary: snapshot.analysisSummary,
     findings: snapshot.findings,
     toolchain: snapshot.pythonToolchain,
+    cppToolchain: snapshot.cppToolchain,
   });
 
   logger.info('Opened Pre-Execution Cost Report.');
@@ -65,4 +75,34 @@ export async function runGeneratePostExecutionReportCommand(
 
   logger.info('Opened Post-Execution Cost Report.');
   showPostExecutionReportWebview(report);
+}
+
+export async function runGenerateComparisonReportCommand(
+  store: WorkspaceStateStore,
+  logger: Logger,
+  extensionPath: string
+): Promise<void> {
+  if (!store.getSnapshot().benchmarkSummary) {
+    const ok = await runBenchmarkOptimizationCommand(store, logger, extensionPath);
+    if (!ok) {
+      return;
+    }
+  }
+
+  const snapshot = store.getSnapshot();
+  if (!snapshot.scanSummary || !snapshot.benchmarkSummary) {
+    vscode.window.showWarningMessage(
+      'CostLens: Benchmark at least one optimization candidate before generating Report C.'
+    );
+    return;
+  }
+
+  const report = buildOptimizationComparisonReport({
+    scanSummary: snapshot.scanSummary,
+    benchmarkSummary: snapshot.benchmarkSummary,
+    findings: snapshot.findings,
+  });
+
+  logger.info('Opened Optimization Comparison Report (Report C).');
+  showOptimizationComparisonReportWebview(report);
 }

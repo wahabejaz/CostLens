@@ -1,5 +1,6 @@
 import { CostFinding } from '../core/findings';
 import {
+  OptimizationComparisonReport,
   OptimizationRecommendationEntry,
   PostExecutionReport,
   PreExecutionReport,
@@ -194,7 +195,11 @@ export function renderPreExecutionReportHtml(
     <div>
       <div class="tag">${escapeHtml(report.label)}</div>
       <h1>Pre-Execution Cost Report — ${escapeHtml(report.project.name)}</h1>
-      <div class="muted">Generated ${escapeHtml(report.generatedAt)} &bull; Language: ${escapeHtml(report.project.languageMode)} &bull; Python ${escapeHtml(report.toolStatus.pythonVersion ?? 'N/A')} &bull; Radon ${escapeHtml(report.toolStatus.radonVersion ?? 'Not installed')}</div>
+      <div class="muted">Generated ${escapeHtml(report.generatedAt)} &bull; Language: ${escapeHtml(report.project.languageMode)} &bull; Python ${escapeHtml(report.toolStatus.pythonVersion ?? 'N/A')} &bull; Radon ${escapeHtml(report.toolStatus.radonVersion ?? 'Not installed')}${
+        report.toolStatus.cppCompiler
+          ? ` &bull; C++: ${escapeHtml(report.toolStatus.cppCompiler)} (${escapeHtml(report.toolStatus.clangAst ?? 'structural')})`
+          : ''
+      }</div>
     </div>
     ${exportBar}
   </header>
@@ -422,7 +427,11 @@ export function renderPostExecutionReportHtml(
     <h2>Execution Environment &amp; Provenance</h2>
     <ul class="env-list">
       <li><div class="muted">Operating System</div><strong>${escapeHtml(report.environment.os)}</strong></li>
-      <li><div class="muted">Runtime Version</div><strong>${escapeHtml(report.environment.runtimeOrCompilerVersion)}</strong></li>
+      <li><div class="muted">Runtime Version</div><strong>${escapeHtml(report.environment.runtimeOrCompilerVersion)}</strong>${
+        report.environment.compilerFlags && report.environment.compilerFlags.length > 0
+          ? `<div class="muted">Flags: <code>${escapeHtml(report.environment.compilerFlags.join(' '))}</code></div>`
+          : ''
+      }</li>
       <li><div class="muted">Profiler Tool &amp; Version</div><strong>${escapeHtml(report.environment.profilerTool)} (${escapeHtml(report.environment.toolVersion)})</strong></li>
       <li><div class="muted">Profiled Input</div><code>${escapeHtml(report.environment.inputDescription)}</code></li>
     </ul>
@@ -474,6 +483,199 @@ export function renderPostExecutionReportHtml(
 
   <section class="card">
     <h2>Profiler Limitations &amp; Measurement Notes</h2>
+    <ul>${limitationsHtml}</ul>
+  </section>
+
+  ${
+    options?.includeExportButton
+      ? `<script>
+          const vscode = acquireVsCodeApi();
+          document.getElementById('exportHtmlBtn')?.addEventListener('click', () => {
+            vscode.postMessage({ command: 'exportHtml' });
+          });
+        </script>`
+      : ''
+  }
+</body>
+</html>`;
+}
+
+function formatMemoryDeltaForHtml(bytes?: number): string {
+  if (bytes === undefined || bytes === null) {
+    return 'N/A';
+  }
+  const sign = bytes > 0 ? '+' : bytes < 0 ? '-' : '';
+  const abs = Math.abs(bytes);
+  if (abs >= 1024 * 1024) {
+    return `${sign}${(abs / (1024 * 1024)).toFixed(2)} MiB`;
+  }
+  if (abs >= 1024) {
+    return `${sign}${(abs / 1024).toFixed(1)} KiB`;
+  }
+  return `${sign}${abs} B`;
+}
+
+export function renderOptimizationComparisonReportHtml(
+  report: OptimizationComparisonReport,
+  options?: { includeExportButton?: boolean }
+): string {
+  const comparisonRows =
+    report.comparisons.length > 0
+      ? report.comparisons
+          .map((c) => {
+            const statusBadge =
+              c.correctnessStatus === 'passed'
+                ? '<span class="badge badge-confirmed">PASSED</span>'
+                : c.correctnessStatus === 'failed'
+                  ? '<span class="badge badge-critical">FAILED</span>'
+                  : '<span class="badge badge-medium">INCONCLUSIVE</span>';
+            const evidenceBadge =
+              c.evidenceSource === 'profiler-confirmed'
+                ? '<span class="badge badge-confirmed">Profiler-Confirmed</span>'
+                : '<span class="badge badge-estimate">Static Estimate</span>';
+            const acceptedTag = c.accepted ? ' &bull; <span class="badge badge-low">APPLIED</span>' : '';
+            const b = c.benchmark;
+            const origTime = b
+              ? `${formatMsForHtml(b.originalMedianMs)}<div class="muted">&plusmn; ${formatMsForHtml(b.originalStdDevMs)}</div>`
+              : 'N/A';
+            const optTime = b
+              ? `${formatMsForHtml(b.optimizedMedianMs)}<div class="muted">&plusmn; ${formatMsForHtml(b.optimizedStdDevMs)}</div>`
+              : 'N/A';
+            const speedupCell = b
+              ? `<strong>${b.speedupFactor.toFixed(2)}x</strong><div class="muted">${b.runs} runs (${b.warmupRuns} warmup)</div>`
+              : 'N/A';
+            const memCell = b
+              ? `${escapeHtml(formatMemoryDeltaForHtml(b.memoryDeltaBytes))}<div class="muted">${escapeHtml(formatBytesForHtml(b.originalPeakMemoryBytes))} &rarr; ${escapeHtml(formatBytesForHtml(b.optimizedPeakMemoryBytes))}</div>`
+              : 'N/A';
+
+            return `<tr>
+              <td>${statusBadge}${acceptedTag}<div class="muted" style="margin-top:4px">${evidenceBadge}</div></td>
+              <td><code>${escapeHtml(c.relativePath)}</code>${
+                c.functionName ? `<div class="muted">${escapeHtml(c.functionName)}</div>` : ''
+              }</td>
+              <td><strong>${escapeHtml(c.optimizationTitle)}</strong><div class="muted">${escapeHtml(c.category)} &bull; <code>${escapeHtml(c.ruleId)}</code></div><div class="muted">${escapeHtml(c.correctnessDetails ?? '')}</div></td>
+              <td>${origTime}</td>
+              <td>${optTime}</td>
+              <td>${speedupCell}</td>
+              <td>${memCell}</td>
+            </tr>`;
+          })
+          .join('\n')
+      : '<tr><td colspan="7" class="muted">No optimization candidates have been benchmarked yet.</td></tr>';
+
+  const limitationsHtml =
+    report.limitations.length > 0
+      ? report.limitations.map((item) => `<li>${escapeHtml(item)}</li>`).join('')
+      : '<li class="muted">No additional limitations recorded.</li>';
+
+  const exportBar = options?.includeExportButton
+    ? `<button id="exportHtmlBtn" class="btn">Export HTML Report</button>`
+    : '';
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CostLens Optimization Comparison Report (Report C) — ${escapeHtml(report.project.name)}</title>
+  <style>
+    :root {
+      color-scheme: dark light;
+      --bg: #11161d;
+      --card: #1a222d;
+      --border: #2b3748;
+      --text: #e6edf3;
+      --muted: #9aa7b8;
+      --accent: #a371f7;
+    }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 0; padding: 24px; background: var(--bg); color: var(--text); line-height: 1.5; }
+    header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; border-bottom: 1px solid var(--border); padding-bottom: 16px; margin-bottom: 20px; }
+    .tag { display: inline-block; padding: 4px 10px; border-radius: 999px; background: rgba(163,113,247,0.18); color: var(--accent); font-size: 12px; font-weight: 600; margin-bottom: 8px; }
+    h1 { margin: 0 0 4px 0; font-size: 22px; }
+    h2 { margin: 0 0 12px 0; font-size: 16px; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 12px; margin-bottom: 20px; }
+    .metric { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; }
+    .metric .label { font-size: 12px; color: var(--muted); }
+    .metric .value { font-size: 22px; font-weight: 700; margin-top: 4px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 16px; margin-bottom: 16px; overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; }
+    .env-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 8px; margin: 0; padding: 0; list-style: none; }
+    .env-list li { border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; }
+    .badge { display: inline-block; padding: 2px 7px; border-radius: 4px; font-size: 11px; font-weight: 700; }
+    .badge-critical { background: #6e1414; color: #ffd4d4; }
+    .badge-high { background: #7a3808; color: #ffe0c2; }
+    .badge-medium { background: #5e4b08; color: #fff1b8; }
+    .badge-low { background: #1d3d5c; color: #cfe8ff; }
+    .badge-confirmed { background: #1e5c34; color: #c7f9d4; }
+    .badge-estimate { background: #2c3e55; color: #d6e9ff; }
+    .notes-list { margin: 0; padding-left: 16px; font-size: 12px; }
+    .snippet-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 6px; }
+    pre { margin: 4px 0 0 0; padding: 8px; background: rgba(0,0,0,0.25); border: 1px solid var(--border); border-radius: 6px; overflow-x: auto; }
+    .btn { background: var(--accent); color: #09131d; border: none; padding: 8px 14px; border-radius: 6px; font-weight: 600; cursor: pointer; }
+    code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <div class="tag">${escapeHtml(report.label)}</div>
+      <h1>Optimization Comparison Report (Report C) — ${escapeHtml(report.project.name)}</h1>
+      <div class="muted">Generated ${escapeHtml(report.generatedAt)} &bull; Runner: <code>${escapeHtml(report.environment.profilerTool)}</code> &bull; Runs: ${report.summary.runs} measured + ${report.summary.warmupRuns} warmup</div>
+    </div>
+    ${exportBar}
+  </header>
+
+  <section class="grid">
+    <div class="metric"><div class="label">Candidates Evaluated</div><div class="value">${report.summary.totalEvaluated}</div></div>
+    <div class="metric"><div class="label">Correctness Passed</div><div class="value">${report.summary.passedCount}</div></div>
+    <div class="metric"><div class="label">Correctness Failed</div><div class="value">${report.summary.failedCount}</div></div>
+    <div class="metric"><div class="label">Measured Faster</div><div class="value">${report.summary.improvedCount}</div></div>
+    <div class="metric"><div class="label">Best Verified Speedup</div><div class="value">${report.summary.bestSpeedupFactor !== undefined ? `${report.summary.bestSpeedupFactor.toFixed(2)}x` : 'N/A'}</div></div>
+    <div class="metric"><div class="label">Best Peak Memory Saved</div><div class="value">${report.summary.bestMemorySavingsBytes !== undefined ? escapeHtml(formatBytesForHtml(report.summary.bestMemorySavingsBytes)) : 'N/A'}</div></div>
+  </section>
+
+  <section class="card">
+    <h2>Benchmark Methodology &amp; Environment Provenance</h2>
+    <ul class="env-list">
+      <li><div class="muted">Operating System</div><strong>${escapeHtml(report.environment.os)}</strong></li>
+      <li><div class="muted">Runtime Version</div><strong>${escapeHtml(report.environment.runtimeOrCompilerVersion)}</strong>${
+        report.environment.compilerFlags && report.environment.compilerFlags.length > 0
+          ? `<div class="muted">Flags: <code>${escapeHtml(report.environment.compilerFlags.join(' '))}</code></div>`
+          : ''
+      }</li>
+      <li><div class="muted">Benchmark Harness</div><strong>${escapeHtml(report.environment.profilerTool)} (${escapeHtml(report.environment.toolVersion)})</strong></li>
+      <li><div class="muted">Workload / Input</div><code>${escapeHtml(report.environment.inputDescription)}</code></li>
+    </ul>
+  </section>
+
+  <section class="card">
+    <h2>Before vs. After Controlled Benchmark Results (${report.comparisons.length})</h2>
+    <p class="muted">Candidates are staged purely in memory without modifying source files on disk. Warmup iterations precede interleaved original/candidate runs; median wall-clock duration and peak traced heap memory are reported alongside sample standard deviation.</p>
+    <table>
+      <thead>
+        <tr><th>Correctness &amp; Evidence</th><th>Location</th><th>Optimization &amp; Verification Details</th><th>Original Median</th><th>Optimized Median</th><th>Speedup</th><th>Peak Memory Delta</th></tr>
+      </thead>
+      <tbody>${comparisonRows}</tbody>
+    </table>
+  </section>
+
+  ${
+    report.unbenchmarkedRecommendations.length > 0
+      ? `<section class="card">
+          <h2>Remaining Unbenchmarked Recommendations (${report.unbenchmarkedRecommendations.length})</h2>
+          <table>
+            <thead><tr><th>Evidence &amp; Priority</th><th>Location</th><th>Recommendation &amp; Rationale</th><th>Expected Delta (Estimate)</th><th>Behavior &amp; Edge-Case Caveats</th></tr></thead>
+            <tbody>${renderOptimizationRecommendationsRows(report.unbenchmarkedRecommendations, false)}</tbody>
+          </table>
+        </section>`
+      : ''
+  }
+
+  <section class="card">
+    <h2>Benchmark Limitations &amp; Methodology Notes</h2>
     <ul>${limitationsHtml}</ul>
   </section>
 

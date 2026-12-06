@@ -1,8 +1,16 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { renderPostExecutionReportHtml, renderPreExecutionReportHtml } from '../reporting/htmlExporter';
-import { PostExecutionReport, PreExecutionReport } from '../reporting/reportBuilder';
+import {
+  renderOptimizationComparisonReportHtml,
+  renderPostExecutionReportHtml,
+  renderPreExecutionReportHtml,
+} from '../reporting/htmlExporter';
+import {
+  OptimizationComparisonReport,
+  PostExecutionReport,
+  PreExecutionReport,
+} from '../reporting/reportBuilder';
 
 export function showPreExecutionReportWebview(report: PreExecutionReport): void {
   const panel = vscode.window.createWebviewPanel(
@@ -66,6 +74,45 @@ export function showPostExecutionReportWebview(report: PostExecutionReport): voi
       const standaloneHtml = renderPostExecutionReportHtml(report, { includeExportButton: false });
       await fs.promises.writeFile(saveUri.fsPath, standaloneHtml, 'utf8');
       vscode.window.showInformationMessage(`CostLens report exported to ${saveUri.fsPath}`);
+    }
+  });
+}
+
+export function showOptimizationComparisonReportWebview(
+  report: OptimizationComparisonReport
+): void {
+  const panel = vscode.window.createWebviewPanel(
+    'costlens.optimizationComparisonReport',
+    `CostLens Optimization Comparison (Report C): ${report.project.name}`,
+    vscode.ViewColumn.One,
+    {
+      enableScripts: true,
+      retainContextWhenHidden: true,
+    }
+  );
+
+  panel.webview.html = renderOptimizationComparisonReportHtml(report, {
+    includeExportButton: true,
+  });
+
+  panel.webview.onDidReceiveMessage(async (msg: { command?: string }) => {
+    if (msg.command === 'exportHtml') {
+      const defaultUri = vscode.Uri.file(
+        path.join(report.project.rootPath, 'costlens-optimization-comparison-report.html')
+      );
+      const saveUri = await vscode.window.showSaveDialog({
+        defaultUri,
+        filters: { HTML: ['html'] },
+        saveLabel: 'Export CostLens Report C',
+      });
+      if (!saveUri) {
+        return;
+      }
+      const standaloneHtml = renderOptimizationComparisonReportHtml(report, {
+        includeExportButton: false,
+      });
+      await fs.promises.writeFile(saveUri.fsPath, standaloneHtml, 'utf8');
+      vscode.window.showInformationMessage(`CostLens Report C exported to ${saveUri.fsPath}`);
     }
   });
 }

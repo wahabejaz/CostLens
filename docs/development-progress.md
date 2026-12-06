@@ -34,7 +34,21 @@
 - [x] **Optimization Recommendations** section added to Pre-Execution (Report A) and Post-Execution (Report B) reports in `src/reporting/reportBuilder.ts` and `src/reporting/htmlExporter.ts`, tagging `Profiler-Confirmed` vs `Static Estimate`.
 - [x] Comprehensive unit tests in `test/unit/optimizationEngine.test.ts` and `test/unit/treeViewProvider.test.ts`.
 
+## Phase 5 — Benchmarking Engine + Report C (Completed)
+- [x] Isolated Python benchmarking & correctness verification runner (`python/benchmark_runner.py` & `src/benchmarking/benchmarkRunner.ts`) staging candidate code purely in memory (`sys.meta_path` import redirection + `sys.dont_write_bytecode = True`) without modifying any user source files on disk.
+- [x] Automated correctness verification gate running project tests (`pytest` / `unittest`) and workload output/return-value equivalence checks (`passed`, `failed`, `inconclusive`) before trusting any measured speedup.
+- [x] Controlled interleaved warmup + repeated benchmark execution (`time.perf_counter_ns` + `tracemalloc`) recording median duration, sample standard deviation, speedup factor, peak memory delta, and full environment provenance (`BenchmarkMetrics`, `BenchmarkRunSummary`).
+- [x] Optimization Comparison Report (Report C) in `src/reporting/reportBuilder.ts`, `src/reporting/htmlExporter.ts`, and `src/providers/reportWebview.ts` with self-contained HTML export.
+- [x] Commands & UI integration: `CostLens: Verify & Benchmark Optimization` (`costlens.benchmarkOptimization`), `CostLens: Generate Optimization Comparison Report (Report C)` (`costlens.generateComparisonReport`), inline **Verify & Benchmark** flow in side-by-side diff review (`src/commands/optimizeCode.ts`), plus Dashboard, Findings, CodeLens, CodeActions, and Hover updates.
+- [x] Comprehensive unit tests in `test/unit/benchmarkEngine.test.ts`.
+
+## Phase 6 — C++ Integration (Completed)
+- [x] C++ toolchain discovery (`detectCppToolchain` in `src/integrations/toolManager.ts`) probing `clang++`, `g++`, Clang AST, `clang-tidy`, Valgrind `callgrind`, Google Benchmark, and `compile_commands.json` with graceful fallback hints.
+- [x] C++ static analysis (`src/integrations/cpp/cppStaticAnalyzer.ts` + `normalizeCppStaticAnalysis` / `mergeStaticAnalyses` in `src/core/costModel.ts`): Clang `-Xclang -ast-dump=json` parser, `clang-tidy` parser, `.h` C vs. C++ header disambiguation, and built-in deterministic C++ structural analyzer supporting Python-only, C++-only, and mixed projects.
+- [x] C++ runtime profiling & Callgrind correlation (`src/integrations/cpp/cppRuntimeProfiler.ts`): full `callgrind.out` parser (`parseCallgrindOutput`) plus isolated temp-build execution fallback feeding into `correlateFindings` and Report B with `compilerFlags`.
+- [x] Deterministic C++ optimization rules in `src/core/optimizationEngine.ts` (`const T&` parameters, `const auto&` range-for, `std::endl` → `'\n'`, `std::vector::reserve()`, `std::unordered_set` lookup, `std::sort`, `std::string::reserve()`, nested loops, branching recursion, high CC, and runtime hotspots).
+- [x] C++ isolated verification & benchmarking (`src/benchmarking/cppBenchmarkRunner.ts`): Google Benchmark JSON parser (`parseGoogleBenchmarkJson`) + isolated temp-directory compilation & interleaved timing harness integrated into `CostLens: Verify & Benchmark Optimization`, diff review, and Report C.
+- [x] C++ sample fixtures (`test/fixtures/cpp_sample/`) and comprehensive unit tests in `test/unit/cppIntegration.test.ts`.
+
 ## Upcoming Phases
-- [ ] **Phase 5:** Benchmarking Engine + Report C
-- [ ] **Phase 6:** C++ Integration (Clang AST + clang-tidy + Callgrind + Google Benchmark)
 - [ ] **Phase 7:** Finalization, HTML/PDF Export, and Demo Project

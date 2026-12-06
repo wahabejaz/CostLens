@@ -74,6 +74,17 @@ export class CostLensCodeActionProvider implements vscode.CodeActionProvider {
         arguments: [finding.id],
       };
       actions.push(refactor);
+
+      const benchmarkAction = new vscode.CodeAction(
+        `CostLens: Verify & Benchmark — ${opt.title} [${tag}]`,
+        vscode.CodeActionKind.RefactorRewrite
+      );
+      benchmarkAction.command = {
+        command: 'costlens.benchmarkOptimization',
+        title: 'CostLens: Verify & Benchmark Optimization',
+        arguments: [finding.id],
+      };
+      actions.push(benchmarkAction);
     });
 
     if (costLensDiagnostics.length === 0) {

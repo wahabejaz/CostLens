@@ -9,6 +9,11 @@ import {
 } from '../core/optimizationEngine';
 import { Logger } from '../utils/logger';
 import { WorkspaceStateStore } from '../utils/workspaceState';
+import {
+  executeBenchmarkForFinding,
+  formatBenchmarkSummaryToast,
+  resolveBenchmarkWorkload,
+} from './benchmarkOptimization';
 
 export { PreparedCandidate, prepareOptimizationCandidate };
 
@@ -178,7 +183,8 @@ export async function runOptimizeFunctionCommand(
   store: WorkspaceStateStore,
   logger: Logger,
   candidateProvider: CostLensCandidateContentProvider,
-  arg?: unknown
+  arg?: unknown,
+  extensionPath?: string
 ): Promise<boolean> {
   const finding = await resolveTargetFinding(store, arg);
   if (!finding || !finding.optimization) {
@@ -219,16 +225,79 @@ export async function runOptimizeFunctionCommand(
   await vscode.commands.executeCommand('vscode.diff', originalUri, candidateUri, diffTitle);
 
   const caveatSummary = opt.edgeCaseWarnings[0] ?? opt.behaviorPreservationNotes[0] ?? '';
-  const confirmMessage =
+  let confirmMessage =
     `CostLens [${evidenceTag}]: ${opt.title}` +
     (opt.expectedComplexityDelta ? ` (${opt.expectedComplexityDelta})` : '') +
     (caveatSummary ? ` — Note: ${caveatSummary}` : '');
 
-  const choice = await vscode.window.showInformationMessage(
-    confirmMessage,
-    'Accept & Apply',
-    'Reject'
+  if (opt.correctnessStatus !== 'unverified' && opt.benchmark) {
+    confirmMessage +=
+      ` | Correctness: ${opt.correctnessStatus.toUpperCase()} | Measured: ` +
+      `${opt.benchmark.originalMedianMs.toFixed(2)} ms → ${opt.benchmark.optimizedMedianMs.toFixed(2)} ms (${opt.benchmark.speedupFactor.toFixed(2)}x)`;
+  }
+
+  const canBenchmark = Boolean(
+    extensionPath &&
+      snapshot.scanSummary &&
+      (finding.language === 'python' || finding.language === 'cpp')
   );
+  let choice = canBenchmark
+    ? await vscode.window.showInformationMessage(
+        confirmMessage,
+        'Accept & Apply',
+        'Verify & Benchmark',
+        'Reject'
+      )
+    : await vscode.window.showInformationMessage(
+        confirmMessage,
+        'Accept & Apply',
+        'Reject'
+      );
+
+  if (choice === 'Verify & Benchmark' && snapshot.scanSummary && extensionPath) {
+    const langFiles = snapshot.scanSummary.files.filter((f) => f.language === finding.language);
+    const workload = await resolveBenchmarkWorkload(
+      snapshot.scanSummary.rootPath,
+      langFiles,
+      finding
+    );
+    if (workload) {
+      const benchResult = await executeBenchmarkForFinding(
+        store,
+        logger,
+        extensionPath,
+        finding,
+        workload
+      );
+      if (benchResult) {
+        const benchSummaryText = formatBenchmarkSummaryToast(finding, benchResult);
+        const warningPrefix =
+          benchResult.correctnessStatus === 'failed'
+            ? 'WARNING — Correctness check FAILED! '
+            : '';
+        const postBenchChoice = await vscode.window.showInformationMessage(
+          `${warningPrefix}${benchSummaryText}`,
+          'Accept & Apply',
+          'Open Report C',
+          'Reject'
+        );
+        if (postBenchChoice === 'Open Report C') {
+          await vscode.commands.executeCommand('costlens.generateComparisonReport');
+          choice = await vscode.window.showInformationMessage(
+            `${warningPrefix}Apply "${opt.title}" to ${finding.relativePath}?`,
+            'Accept & Apply',
+            'Reject'
+          );
+        } else {
+          choice = postBenchChoice;
+        }
+      } else {
+        choice = 'Reject';
+      }
+    } else {
+      choice = 'Reject';
+    }
+  }
 
   if (choice !== 'Accept & Apply') {
     candidateProvider.clearCandidate(candidateUri);
@@ -272,6 +341,7 @@ export async function runOptimizeFunctionCommand(
   }
 
   await doc.save();
+  store.markOptimizationAccepted(finding.id);
   logger.info(
     `Applied CostLens optimization (${opt.ruleId}) to ${finding.relativePath}:${finding.range.start.line}.`
   );

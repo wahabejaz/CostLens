@@ -131,6 +131,23 @@ export class CostLensHoverProvider implements vscode.HoverProvider {
             `- **Caveats & Edge Cases:** ${opt.edgeCaseWarnings.join(' ')}\n`
           );
         }
+        if (opt.correctnessStatus !== 'unverified' || opt.benchmark) {
+          md.appendMarkdown(
+            `- **Correctness Verification:** \`${opt.correctnessStatus.toUpperCase()}\`${
+              opt.correctnessDetails ? ` — ${opt.correctnessDetails}` : ''
+            }\n`
+          );
+        }
+        if (opt.benchmark) {
+          const b = opt.benchmark;
+          const memDelta =
+            b.memoryDeltaBytes !== undefined
+              ? ` | **Memory Delta:** ${b.memoryDeltaBytes >= 0 ? '+' : ''}${(b.memoryDeltaBytes / 1024).toFixed(1)} KiB`
+              : '';
+          md.appendMarkdown(
+            `- **Controlled Benchmark (Report C):** ${b.originalMedianMs.toFixed(2)} ms → ${b.optimizedMedianMs.toFixed(2)} ms (**${b.speedupFactor.toFixed(2)}x**, ${b.runs} runs + ${b.warmupRuns} warmup)${memDelta}\n`
+          );
+        }
         if (opt.editPreview) {
           md.appendMarkdown(
             `\n*Use CodeLens or Quick Fix (\`CostLens: Optimize This Function\`) to review the side-by-side diff before applying.*\n`

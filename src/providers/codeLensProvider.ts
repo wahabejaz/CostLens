@@ -15,8 +15,14 @@ function buildOptimizeLens(range: vscode.Range, fnFindings: readonly CostFinding
     opt.evidenceSource === 'profiler-confirmed' ? 'Profiler-Confirmed' : 'Static Estimate';
   const caveat = opt.edgeCaseWarnings[0] ? ` | Caveat: ${opt.edgeCaseWarnings[0]}` : '';
   const extraCount = ranked.length > 1 ? ` (+${ranked.length - 1} more)` : '';
+  const benchTag =
+    opt.correctnessStatus !== 'unverified'
+      ? opt.benchmark
+        ? ` | ${opt.correctnessStatus.toUpperCase()} ${opt.benchmark.speedupFactor.toFixed(2)}x`
+        : ` | ${opt.correctnessStatus.toUpperCase()}`
+      : '';
   return new vscode.CodeLens(range, {
-    title: `Optimize This Function: ${opt.title} [${evidenceTag}]${extraCount}`,
+    title: `Optimize This Function: ${opt.title} [${evidenceTag}${benchTag}]${extraCount}`,
     command: 'costlens.optimizeFunction',
     arguments: [best.id],
     tooltip: `${opt.rationale}${caveat}`,

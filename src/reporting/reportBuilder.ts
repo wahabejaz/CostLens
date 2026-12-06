@@ -1,5 +1,7 @@
 import {
   AnalyzedFunctionSummary,
+  BenchmarkComparisonEntry,
+  BenchmarkRunSummary,
   CostFinding,
   EvidenceSource,
   FindingSeverity,
@@ -14,7 +16,7 @@ import {
   generateOptimizationSuggestions,
   rankOptimizationFindings,
 } from '../core/optimizationEngine';
-import { PythonToolchainStatus } from '../integrations/toolManager';
+import { CppToolchainStatus, PythonToolchainStatus } from '../integrations/toolManager';
 
 export interface OptimizationRecommendationEntry {
   findingId: string;
@@ -121,6 +123,9 @@ export interface PreExecutionReport {
     pythonVersion?: string;
     radonVersion?: string;
     radonInstallHint?: string;
+    cppCompiler?: string;
+    clangAst?: string;
+    clangTidy?: string;
   };
   potentiallyExpensiveFunctions: AnalyzedFunctionSummary[];
   cpuConcerns: CostFinding[];
@@ -139,8 +144,9 @@ export function buildPreExecutionReport(options: {
   analysisSummary: StaticAnalysisSummary;
   findings: CostFinding[];
   toolchain?: PythonToolchainStatus;
+  cppToolchain?: CppToolchainStatus;
 }): PreExecutionReport {
-  const { scanSummary, analysisSummary, findings, toolchain } = options;
+  const { scanSummary, analysisSummary, findings, toolchain, cppToolchain } = options;
 
   const potentiallyExpensiveFunctions = analysisSummary.functions
     .filter(
@@ -175,6 +181,21 @@ export function buildPreExecutionReport(options: {
       pythonVersion: toolchain?.python?.version,
       radonVersion: toolchain?.radon.available ? toolchain.radon.version : undefined,
       radonInstallHint: toolchain?.radon.available ? undefined : toolchain?.radon.installHint,
+      cppCompiler: cppToolchain?.compiler
+        ? `${cppToolchain.compiler.kind} ${cppToolchain.compiler.version}`
+        : cppToolchain
+          ? 'Not installed (structural analysis only)'
+          : undefined,
+      clangAst: cppToolchain
+        ? cppToolchain.clangAst.available
+          ? `Clang ${cppToolchain.clangAst.version}`
+          : 'Built-in C++ structural fallback'
+        : undefined,
+      clangTidy: cppToolchain
+        ? cppToolchain.clangTidy.available
+          ? `clang-tidy ${cppToolchain.clangTidy.version}`
+          : 'Built-in C++ checks fallback'
+        : undefined,
     },
     potentiallyExpensiveFunctions,
     cpuConcerns: findings.filter((f) =>
@@ -292,5 +313,104 @@ export function buildPostExecutionReport(options: {
     notProfiledFindings,
     optimizationRecommendations: buildOptimizationRecommendations(findings, scanSummary.rootPath),
     limitations: profilingSummary.limitations,
+  };
+}
+
+export interface OptimizationComparisonReport {
+  reportType: 'optimization-comparison';
+  label: string;
+  generatedAt: string;
+  project: {
+    name: string;
+    rootPath: string;
+    languageMode: string;
+    entryRelativePath?: string;
+  };
+  environment: RuntimeEnvironment;
+  summary: {
+    benchmarkedAt: string;
+    durationMs: number;
+    runs: number;
+    warmupRuns: number;
+    totalEvaluated: number;
+    passedCount: number;
+    failedCount: number;
+    inconclusiveCount: number;
+    improvedCount: number;
+    regressedCount: number;
+    bestSpeedupFactor?: number;
+    bestMemorySavingsBytes?: number;
+  };
+  comparisons: BenchmarkComparisonEntry[];
+  unbenchmarkedRecommendations: OptimizationRecommendationEntry[];
+  limitations: string[];
+}
+
+export function buildOptimizationComparisonReport(options: {
+  scanSummary: ProjectScanSummary;
+  benchmarkSummary: BenchmarkRunSummary;
+  findings: readonly CostFinding[];
+}): OptimizationComparisonReport {
+  const { scanSummary, benchmarkSummary, findings } = options;
+
+  const sortedComparisons = [...benchmarkSummary.entries].sort((a, b) => {
+    const rank = (s: BenchmarkComparisonEntry['correctnessStatus']) =>
+      s === 'passed' ? 0 : s === 'inconclusive' ? 1 : 2;
+    const rDiff = rank(a.correctnessStatus) - rank(b.correctnessStatus);
+    if (rDiff !== 0) {
+      return rDiff;
+    }
+    return (b.benchmark?.speedupFactor ?? 0) - (a.benchmark?.speedupFactor ?? 0);
+  });
+
+  const passedWithBench = sortedComparisons.filter(
+    (c) => c.correctnessStatus === 'passed' && c.benchmark !== undefined
+  );
+  const bestSpeedupFactor =
+    passedWithBench.length > 0
+      ? Math.max(...passedWithBench.map((c) => c.benchmark!.speedupFactor))
+      : undefined;
+
+  const memorySavings = passedWithBench
+    .map((c) => c.benchmark?.memoryDeltaBytes)
+    .filter((d): d is number => typeof d === 'number' && d < 0)
+    .map((d) => Math.abs(d));
+  const bestMemorySavingsBytes =
+    memorySavings.length > 0 ? Math.max(...memorySavings) : undefined;
+
+  const benchmarkedIds = new Set(sortedComparisons.map((c) => c.findingId));
+  const unbenchmarkedRecommendations = buildOptimizationRecommendations(
+    findings,
+    scanSummary.rootPath
+  ).filter((rec) => !benchmarkedIds.has(rec.findingId));
+
+  return {
+    reportType: 'optimization-comparison',
+    label: 'Verified Optimization Comparison (Report C — Controlled Benchmark)',
+    generatedAt: new Date().toISOString(),
+    project: {
+      name: scanSummary.projectName,
+      rootPath: scanSummary.rootPath,
+      languageMode: scanSummary.languageMode,
+      entryRelativePath: benchmarkSummary.entryRelativePath,
+    },
+    environment: benchmarkSummary.environment,
+    summary: {
+      benchmarkedAt: benchmarkSummary.benchmarkedAt,
+      durationMs: benchmarkSummary.durationMs,
+      runs: benchmarkSummary.runs,
+      warmupRuns: benchmarkSummary.warmupRuns,
+      totalEvaluated: benchmarkSummary.totalEvaluated,
+      passedCount: benchmarkSummary.passedCount,
+      failedCount: benchmarkSummary.failedCount,
+      inconclusiveCount: benchmarkSummary.inconclusiveCount,
+      improvedCount: benchmarkSummary.improvedCount,
+      regressedCount: benchmarkSummary.regressedCount,
+      bestSpeedupFactor,
+      bestMemorySavingsBytes,
+    },
+    comparisons: sortedComparisons,
+    unbenchmarkedRecommendations,
+    limitations: benchmarkSummary.limitations,
   };
 }

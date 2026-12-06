@@ -1,0 +1,403 @@
+import * as assert from 'assert';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import {
+  benchmarkOptimizationBatch,
+  buildBenchmarkMetricsFromSamples,
+  computeMedian,
+  computeStdDev,
+  runPythonOptimizationBenchmark,
+} from '../../src/benchmarking/benchmarkRunner';
+import { CostFinding, ProjectScanSummary } from '../../src/core/findings';
+import { generateOptimizationSuggestions } from '../../src/core/optimizationEngine';
+import { detectPythonToolchain } from '../../src/integrations/toolManager';
+import { renderOptimizationComparisonReportHtml } from '../../src/reporting/htmlExporter';
+import { buildOptimizationComparisonReport } from '../../src/reporting/reportBuilder';
+import { WorkspaceStateStore } from '../../src/utils/workspaceState';
+
+describe('Phase 5 — Benchmarking Engine & Report C', () => {
+  it('computes median, sample std dev, speedup, and memory delta accurately', () => {
+    assert.strictEqual(computeMedian([]), 0);
+    assert.strictEqual(computeMedian([10]), 10);
+    assert.strictEqual(computeMedian([30, 10, 20]), 20);
+    assert.strictEqual(computeMedian([40, 10, 20, 30]), 25);
+
+    assert.strictEqual(computeStdDev([5]), 0);
+    assert.ok(Math.abs(computeStdDev([10, 12, 14]) - 2) < 1e-9);
+
+    const metrics = buildBenchmarkMetricsFromSamples({
+      runs: 5,
+      warmupRuns: 2,
+      originalSamplesMs: [20, 22, 21, 19, 23],
+      optimizedSamplesMs: [4, 5, 4.5, 4.2, 4.8],
+      originalPeakMemorySamplesBytes: [20480, 20480, 20480],
+      optimizedPeakMemorySamplesBytes: [10240, 10240, 10240],
+      environment: {
+        os: 'test-os',
+        runtimeOrCompilerVersion: 'Python 3.12',
+        inputDescription: 'fn()',
+        profilerTool: 'costlens-benchmark-runner',
+        toolVersion: '1.0',
+        limitations: [],
+      },
+    });
+
+    assert.strictEqual(metrics.originalMedianMs, 21);
+    assert.strictEqual(metrics.optimizedMedianMs, 4.5);
+    assert.ok(Math.abs(metrics.speedupFactor - 21 / 4.5) < 0.01);
+    assert.strictEqual(metrics.memoryDeltaBytes, -10240);
+  });
+
+  it('verifies correctness via unittest and benchmarks naive_fib + set conversion without mutating files', async function () {
+    this.timeout(30000);
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'costlens-p5-'));
+    try {
+      const targetFile = path.join(tmpRoot, 'work.py');
+      const testFile = path.join(tmpRoot, 'test_work.py');
+      const entryFile = path.join(tmpRoot, 'driver.py');
+
+      const originalSource = [
+        'def find_common(items_a, items_b):',
+        '    matches = []',
+        '    for item in items_a:',
+        '        if item in items_b:',
+        '            matches.append(item)',
+        '    return matches',
+        '',
+        'def naive_fib(n):',
+        '    if n <= 1:',
+        '        return n',
+        '    return naive_fib(n - 1) + naive_fib(n - 2)',
+        '',
+      ].join('\n');
+
+      const testSource = [
+        'import unittest',
+        'from work import find_common, naive_fib',
+        '',
+        'class TestWork(unittest.TestCase):',
+        '    def test_find_common(self):',
+        '        self.assertEqual(find_common([1, 2, 3, 4], [2, 4, 6]), [2, 4])',
+        '    def test_fib(self):',
+        '        self.assertEqual(naive_fib(10), 55)',
+        '',
+      ].join('\n');
+
+      const driverSource = [
+        'from work import find_common, naive_fib',
+        'a = list(range(200))',
+        'b = list(range(100, 300))',
+        'res = len(find_common(a, b)) + naive_fib(27)',
+        'print(res)',
+        '',
+      ].join('\n');
+
+      await fs.promises.writeFile(targetFile, originalSource, 'utf8');
+      await fs.promises.writeFile(testFile, testSource, 'utf8');
+      await fs.promises.writeFile(entryFile, driverSource, 'utf8');
+
+      const rawFindings: CostFinding[] = [
+        {
+          id: 'p5-lookup',
+          language: 'python',
+          filePath: targetFile,
+          relativePath: 'work.py',
+          functionName: 'find_common',
+          range: { start: { line: 4, column: 9 }, end: { line: 4, column: 28 } },
+          category: 'inefficient-lookup',
+          severity: 'high',
+          sourceTool: 'python-ast',
+          title: 'Linear membership test on list inside loop',
+          explanation: 'Linear scan in loop.',
+          rationale: 'O(n*m) membership check.',
+          suggestedImprovement: 'Convert items_b to set.',
+          staticMetrics: {
+            isEstimate: true,
+            timeComplexity: 'O(n^2)',
+            confidence: 'high',
+            confidenceReason: 'Loop + in list',
+          },
+        },
+        {
+          id: 'p5-fib',
+          language: 'python',
+          filePath: targetFile,
+          relativePath: 'work.py',
+          functionName: 'naive_fib',
+          range: { start: { line: 8, column: 1 }, end: { line: 11, column: 45 } },
+          category: 'recursion',
+          severity: 'critical',
+          sourceTool: 'python-ast',
+          title: 'Unmemoized branching recursion in naive_fib',
+          explanation: 'Exponential branching recursion.',
+          rationale: 'Recomputes subproblems.',
+          suggestedImprovement: 'Add @functools.lru_cache(maxsize=None).',
+          staticMetrics: {
+            isEstimate: true,
+            timeComplexity: 'O(2^n)',
+            confidence: 'high',
+            confidenceReason: 'Two recursive calls',
+          },
+        },
+      ];
+
+      const enriched = generateOptimizationSuggestions(rawFindings, { rootPath: tmpRoot });
+      const toolchain = await detectPythonToolchain({ rootPath: tmpRoot });
+      assert.ok(toolchain.python, 'Expected Python 3 interpreter');
+
+      const { summary, updatedFindings } = await benchmarkOptimizationBatch({
+        rootPath: tmpRoot,
+        findings: enriched,
+        toolchain,
+        entryFile,
+        runs: 3,
+        warmupRuns: 1,
+        testMode: 'unittest',
+      });
+
+      // Verify zero source file mutations on disk
+      const diskAfter = await fs.promises.readFile(targetFile, 'utf8');
+      assert.strictEqual(diskAfter, originalSource);
+
+      assert.strictEqual(summary.totalEvaluated, 2);
+      assert.strictEqual(summary.passedCount, 2);
+      assert.strictEqual(summary.failedCount, 0);
+
+      const fibFinding = updatedFindings.find((f) => f.id === 'p5-fib');
+      assert.ok(fibFinding?.optimization?.benchmark);
+      assert.strictEqual(fibFinding.optimization.correctnessStatus, 'passed');
+      assert.ok(
+        fibFinding.optimization.benchmark.speedupFactor > 2,
+        `Expected lru_cache speedup > 2x, got ${fibFinding.optimization.benchmark.speedupFactor}`
+      );
+      assert.ok(fibFinding.optimization.correctnessDetails?.includes('unittest'));
+    } finally {
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('flags correctness failure when candidate changes behavior or fails unit tests', async function () {
+    this.timeout(20000);
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'costlens-p5-fail-'));
+    try {
+      const targetFile = path.join(tmpRoot, 'broken_opt.py');
+      const testFile = path.join(tmpRoot, 'test_broken_opt.py');
+
+      await fs.promises.writeFile(
+        targetFile,
+        [
+          'def compute_sum(n):',
+          '    return sum([i for i in range(n)])',
+          '',
+        ].join('\n'),
+        'utf8'
+      );
+      await fs.promises.writeFile(
+        testFile,
+        [
+          'import unittest',
+          'from broken_opt import compute_sum',
+          '',
+          'class TestBroken(unittest.TestCase):',
+          '    def test_sum(self):',
+          '        self.assertEqual(compute_sum(5), 10)',
+          '',
+        ].join('\n'),
+        'utf8'
+      );
+
+      const finding: CostFinding = {
+        id: 'fail-1',
+        language: 'python',
+        filePath: targetFile,
+        relativePath: 'broken_opt.py',
+        functionName: 'compute_sum',
+        range: { start: { line: 1, column: 1 }, end: { line: 2, column: 38 } },
+        category: 'memory-allocation',
+        severity: 'medium',
+        sourceTool: 'python-ast',
+        title: 'Broken candidate test',
+        explanation: 'Test failure detection.',
+        rationale: 'Test.',
+        suggestedImprovement: 'Test.',
+        optimization: {
+          ruleId: 'test-broken-rule',
+          title: 'Broken replacement',
+          strategyTitle: 'Broken replacement',
+          category: 'memory',
+          rationale: 'Intentional wrong snippet to test correctness gate.',
+          explanation: 'Wrong snippet.',
+          priorityScore: 50,
+          confidence: 'medium',
+          evidenceSource: 'static-estimate',
+          assumptions: [],
+          behaviorPreservationNotes: [],
+          edgeCaseWarnings: [],
+          correctnessStatus: 'unverified',
+          editPreview: {
+            filePath: targetFile,
+            targetRange: { start: { line: 2, column: 1 }, end: { line: 2, column: 38 } },
+            originalSnippet: '    return sum([i for i in range(n)])',
+            suggestedSnippet: '    return 999',
+            isSafeAutoApply: false,
+          },
+        },
+      };
+
+      const toolchain = await detectPythonToolchain({ rootPath: tmpRoot });
+      assert.ok(toolchain.python);
+
+      const res = await runPythonOptimizationBenchmark({
+        rootPath: tmpRoot,
+        finding,
+        toolchain,
+        callExpression: 'compute_sum(5)',
+        runs: 2,
+        warmupRuns: 0,
+        testMode: 'unittest',
+      });
+
+      assert.strictEqual(res.correctnessStatus, 'failed');
+      assert.ok(
+        res.correctnessDetails.toLowerCase().includes('failed') ||
+          res.correctnessDetails.toLowerCase().includes('differed')
+      );
+    } finally {
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('updates WorkspaceStateStore and builds safely escaped Report C HTML', () => {
+    const store = new WorkspaceStateStore();
+    const scanSummary: ProjectScanSummary = {
+      projectName: 'BenchProj<script>alert(1)</script>',
+      rootPath: '/repo',
+      languageMode: 'python',
+      scannedAt: '2026-12-06T00:00:00.000Z',
+      durationMs: 12,
+      totalFilesScanned: 1,
+      totalLinesOfCode: 50,
+      pythonFileCount: 1,
+      cppFileCount: 0,
+      files: [],
+      detectedConfigs: [],
+      dependencies: [],
+      skippedFiles: [],
+      excludedCount: 0,
+      cancelled: false,
+    };
+    store.setScanResult(scanSummary);
+
+    const finding: CostFinding = {
+      id: 'f-rep',
+      language: 'python',
+      filePath: '/repo/app.py',
+      relativePath: 'app.py',
+      functionName: 'fn<bad>',
+      range: { start: { line: 1, column: 1 }, end: { line: 5, column: 1 } },
+      category: 'recursion',
+      severity: 'critical',
+      sourceTool: 'python-ast',
+      title: 'Naive recursion',
+      explanation: 'Exponential.',
+      rationale: 'Recomputes.',
+      suggestedImprovement: 'Memoize.',
+      optimization: {
+        ruleId: 'py-lru-cache',
+        title: 'Add @functools.lru_cache',
+        strategyTitle: 'Add @functools.lru_cache',
+        category: 'algorithmic',
+        rationale: 'Cache repeated subproblems.',
+        explanation: 'Cache.',
+        priorityScore: 95,
+        confidence: 'high',
+        evidenceSource: 'profiler-confirmed',
+        assumptions: [],
+        behaviorPreservationNotes: [],
+        edgeCaseWarnings: [],
+        correctnessStatus: 'unverified',
+      },
+    };
+    store.setFindings([finding]);
+
+    const env = {
+      os: 'Windows 11',
+      runtimeOrCompilerVersion: 'Python 3.12.0',
+      inputDescription: 'driver.py',
+      profilerTool: 'costlens-benchmark-runner',
+      toolVersion: '1.0',
+      limitations: ['tracemalloc only'],
+    };
+
+    const bench = {
+      runs: 5,
+      warmupRuns: 2,
+      originalMedianMs: 100,
+      optimizedMedianMs: 2,
+      originalStdDevMs: 3.1,
+      optimizedStdDevMs: 0.2,
+      originalPeakMemoryBytes: 65536,
+      optimizedPeakMemoryBytes: 32768,
+      speedupFactor: 50,
+      memoryDeltaBytes: -32768,
+      environment: env,
+    };
+
+    store.recordFindingBenchmark(
+      'f-rep',
+      {
+        correctnessStatus: 'passed',
+        correctnessDetails: 'unittest passed & output matched <tag>',
+        benchmark: bench,
+      },
+      {
+        findingId: 'f-rep',
+        filePath: '/repo/app.py',
+        relativePath: 'app.py',
+        functionName: 'fn<bad>',
+        ruleId: 'py-lru-cache',
+        optimizationTitle: 'Add @functools.lru_cache',
+        category: 'algorithmic',
+        evidenceSource: 'profiler-confirmed',
+        correctnessStatus: 'passed',
+        correctnessDetails: 'unittest passed & output matched <tag>',
+        benchmark: bench,
+      },
+      {
+        durationMs: 420,
+        entryRelativePath: 'driver.py',
+        runs: 5,
+        warmupRuns: 2,
+        environment: env,
+        limitations: ['tracemalloc only'],
+      }
+    );
+    store.markOptimizationAccepted('f-rep');
+
+    const snap = store.getSnapshot();
+    assert.strictEqual(snap.benchmarkStatus, 'completed');
+    assert.strictEqual(snap.benchmarkSummary?.improvedCount, 1);
+    assert.strictEqual(snap.benchmarkSummary?.entries[0].accepted, true);
+    assert.strictEqual(snap.findings[0].optimization?.correctnessStatus, 'passed');
+
+    const report = buildOptimizationComparisonReport({
+      scanSummary,
+      benchmarkSummary: snap.benchmarkSummary!,
+      findings: snap.findings,
+    });
+    assert.strictEqual(report.summary.bestSpeedupFactor, 50);
+    assert.strictEqual(report.summary.bestMemorySavingsBytes, 32768);
+
+    const html = renderOptimizationComparisonReportHtml(report, { includeExportButton: false });
+    assert.ok(html.includes('Optimization Comparison Report (Report C)'));
+    assert.ok(html.includes('50.00x'));
+    assert.ok(html.includes('APPLIED'));
+    assert.ok(!html.includes('<script>alert(1)</script>'));
+    assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+
+    store.clear();
+    assert.strictEqual(store.getSnapshot().benchmarkStatus, 'not_run');
+    assert.strictEqual(store.getSnapshot().benchmarkSummary, undefined);
+  });
+});
