@@ -7,7 +7,9 @@ import {
   buildBenchmarkMetricsFromSamples,
   computeMedian,
   computeStdDev,
+  isAdvisoryOnlyEditPreview,
   runPythonOptimizationBenchmark,
+  summarizeBenchmarkEntries,
 } from '../../src/benchmarking/benchmarkRunner';
 import { CostFinding, ProjectScanSummary } from '../../src/core/findings';
 import { generateOptimizationSuggestions } from '../../src/core/optimizationEngine';
@@ -399,5 +401,138 @@ describe('Phase 5 — Benchmarking Engine & Report C', () => {
     store.clear();
     assert.strictEqual(store.getSnapshot().benchmarkStatus, 'not_run');
     assert.strictEqual(store.getSnapshot().benchmarkSummary, undefined);
+  });
+
+  it('skips comment-only/advisory previews and computes improvedCount/regressedCount only on passed runs', async function () {
+    this.timeout(15000);
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'costlens-p5-advisory-'));
+    try {
+      const targetFile = path.join(tmpRoot, 'matrix.py');
+      await fs.promises.writeFile(
+        targetFile,
+        [
+          'def mat_sum(matrix):',
+          '    total = 0',
+          '    for row in matrix:',
+          '        for val in row:',
+          '            total += val',
+          '    return total',
+          '',
+        ].join('\n'),
+        'utf8'
+      );
+
+      const rawFinding: CostFinding = {
+        id: 'adv-1',
+        language: 'python',
+        filePath: targetFile,
+        relativePath: 'matrix.py',
+        functionName: 'mat_sum',
+        range: { start: { line: 3, column: 5 }, end: { line: 5, column: 25 } },
+        category: 'nested-loop',
+        severity: 'high',
+        sourceTool: 'python-ast',
+        title: 'Nested loop (depth 2)',
+        explanation: 'Depth 2 loop.',
+        rationale: 'Quadratic.',
+        suggestedImprovement: 'Consider numpy.',
+        staticMetrics: {
+          isEstimate: true,
+          timeComplexity: 'O(n^2)',
+          loopNestingDepth: 2,
+          confidence: 'medium',
+          confidenceReason: 'Nested loop',
+        },
+      };
+
+      const [enriched] = generateOptimizationSuggestions([rawFinding], { rootPath: tmpRoot });
+      assert.strictEqual(isAdvisoryOnlyEditPreview(enriched.optimization?.editPreview), true);
+
+      const toolchain = await detectPythonToolchain({ rootPath: tmpRoot });
+      const res = await runPythonOptimizationBenchmark({
+        rootPath: tmpRoot,
+        finding: enriched,
+        toolchain,
+        callExpression: 'mat_sum([[1, 2], [3, 4]])',
+        runs: 2,
+        warmupRuns: 0,
+      });
+
+      assert.strictEqual(res.correctnessStatus, 'inconclusive');
+      assert.strictEqual(res.benchmark, undefined);
+      assert.ok(res.correctnessDetails.toLowerCase().includes('advisory'));
+
+      // Verify improvedCount & regressedCount ignore failed entries
+      const env = {
+        os: 'test',
+        runtimeOrCompilerVersion: 'Python 3.12',
+        inputDescription: 'fn()',
+        profilerTool: 'costlens-benchmark-runner',
+        toolVersion: '1.0',
+        limitations: [],
+      };
+      const counts = summarizeBenchmarkEntries([
+        {
+          findingId: 'e1',
+          filePath: targetFile,
+          relativePath: 'matrix.py',
+          ruleId: 'r1',
+          optimizationTitle: 'Improved',
+          category: 'algorithmic',
+          evidenceSource: 'static-estimate',
+          correctnessStatus: 'passed',
+          benchmark: {
+            runs: 3,
+            warmupRuns: 1,
+            originalMedianMs: 20,
+            optimizedMedianMs: 5,
+            speedupFactor: 4,
+            environment: env,
+          },
+        },
+        {
+          findingId: 'e2',
+          filePath: targetFile,
+          relativePath: 'matrix.py',
+          ruleId: 'r2',
+          optimizationTitle: 'Regressed',
+          category: 'memory',
+          evidenceSource: 'static-estimate',
+          correctnessStatus: 'passed',
+          benchmark: {
+            runs: 3,
+            warmupRuns: 1,
+            originalMedianMs: 10,
+            optimizedMedianMs: 15,
+            speedupFactor: 0.67,
+            environment: env,
+          },
+        },
+        {
+          findingId: 'e3',
+          filePath: targetFile,
+          relativePath: 'matrix.py',
+          ruleId: 'r3',
+          optimizationTitle: 'Failed slower',
+          category: 'memory',
+          evidenceSource: 'static-estimate',
+          correctnessStatus: 'failed',
+          benchmark: {
+            runs: 3,
+            warmupRuns: 1,
+            originalMedianMs: 10,
+            optimizedMedianMs: 25,
+            speedupFactor: 0.4,
+            environment: env,
+          },
+        },
+      ]);
+      assert.strictEqual(counts.passedCount, 2);
+      assert.strictEqual(counts.failedCount, 1);
+      assert.strictEqual(counts.improvedCount, 1);
+      assert.strictEqual(counts.regressedCount, 1);
+    } finally {
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

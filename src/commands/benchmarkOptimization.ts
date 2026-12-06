@@ -4,6 +4,7 @@ import {
   BenchmarkTestMode,
   PythonBenchmarkResult,
   benchmarkOptimizationBatch,
+  isAdvisoryOnlyEditPreview,
   runPythonOptimizationBenchmark,
 } from '../benchmarking/benchmarkRunner';
 import { runCppOptimizationBenchmark } from '../benchmarking/cppBenchmarkRunner';
@@ -348,20 +349,27 @@ export async function runBenchmarkOptimizationCommand(
   }
 
   if (!singleFinding) {
+    const executableRanked = ranked.filter(
+      (f) => !isAdvisoryOnlyEditPreview(f.optimization?.editPreview)
+    );
+    const batchTargets = (executableRanked.length > 0 ? executableRanked : ranked).slice(0, 5);
     type TargetPick = vscode.QuickPickItem & { mode: 'single' | 'batch'; finding?: CostFinding };
     const picks: TargetPick[] = [
       {
-        label: `$(pulse) Benchmark Top ${Math.min(5, ranked.length)} Prioritized Optimizations`,
+        label: `$(pulse) Benchmark Top ${batchTargets.length} Executable Optimizations`,
         description: 'Batch controlled benchmark + Report C',
-        detail: 'Runs correctness verification and before/after timing sequentially for top candidates',
+        detail: 'Runs correctness verification and before/after timing sequentially for top candidates with code edits',
         mode: 'batch',
       },
       ...ranked.map((f) => {
         const opt = f.optimization!;
         const tag =
           opt.evidenceSource === 'profiler-confirmed' ? 'Profiler-Confirmed' : 'Static Estimate';
+        const advisoryTag = isAdvisoryOnlyEditPreview(opt.editPreview)
+          ? ' | Advisory Only'
+          : '';
         return {
-          label: `[${tag} | P${opt.priorityScore}] ${opt.title}`,
+          label: `[${tag} | P${opt.priorityScore}${advisoryTag}] ${opt.title}`,
           description: `${f.relativePath}:${f.range.start.line}${
             f.functionName ? ` (${f.functionName})` : ''
           }`,
@@ -381,7 +389,7 @@ export async function runBenchmarkOptimizationCommand(
     }
 
     if (chosen.mode === 'batch') {
-      targetFindings = ranked.slice(0, 5);
+      targetFindings = batchTargets;
     } else if (chosen.finding) {
       singleFinding = chosen.finding;
     }

@@ -335,6 +335,7 @@ export interface CppToolStatus {
   available: boolean;
   command?: string;
   version?: string;
+  useWsl?: boolean;
   installHint?: string;
   reason?: string;
 }
@@ -373,6 +374,56 @@ function extractVersionString(output: string): string {
   return match ? match[1] : 'unknown';
 }
 
+function discoverVisualStudioBinaries(): {
+  clPaths: string[];
+  clangTidyPaths: string[];
+} {
+  const clPaths: string[] = [];
+  const clangTidyPaths: string[] = [];
+  if (!isWindows()) {
+    return { clPaths, clangTidyPaths };
+  }
+
+  const vsRoots = [
+    'C:\\Program Files (x86)\\Microsoft Visual Studio',
+    'C:\\Program Files\\Microsoft Visual Studio',
+  ];
+  const years = ['2022', '2019'];
+  const editions = ['BuildTools', 'Community', 'Professional', 'Enterprise'];
+
+  for (const root of vsRoots) {
+    for (const year of years) {
+      for (const ed of editions) {
+        const vcTools = path.join(root, year, ed, 'VC', 'Tools');
+        const msvcDir = path.join(vcTools, 'MSVC');
+        if (fs.existsSync(msvcDir)) {
+          try {
+            const versions = fs.readdirSync(msvcDir).sort().reverse();
+            for (const ver of versions) {
+              const cl = path.join(msvcDir, ver, 'bin', 'Hostx64', 'x64', 'cl.exe');
+              if (fs.existsSync(cl)) {
+                clPaths.push(cl);
+              }
+            }
+          } catch {
+            // Ignore unreadable VS folder
+          }
+        }
+        const llvmTidyX64 = path.join(vcTools, 'Llvm', 'x64', 'bin', 'clang-tidy.exe');
+        if (fs.existsSync(llvmTidyX64)) {
+          clangTidyPaths.push(llvmTidyX64);
+        }
+        const llvmTidy = path.join(vcTools, 'Llvm', 'bin', 'clang-tidy.exe');
+        if (fs.existsSync(llvmTidy)) {
+          clangTidyPaths.push(llvmTidy);
+        }
+      }
+    }
+  }
+
+  return { clPaths, clangTidyPaths };
+}
+
 function getCompilerPathCandidates(configuredPath?: string): Array<{
   kind: CppCompilerSpec['kind'];
   command: string;
@@ -403,14 +454,19 @@ function getCompilerPathCandidates(configuredPath?: string): Array<{
     if (fs.existsSync(msysGpp)) {
       candidates.push({ kind: 'g++', command: msysGpp });
     }
+    const vsBins = discoverVisualStudioBinaries();
+    for (const cl of vsBins.clPaths) {
+      candidates.push({ kind: 'cl', command: cl });
+    }
+    candidates.push({ kind: 'cl', command: 'cl' });
   }
 
   return candidates;
 }
 
 /**
- * Discovers installed C++ compilers and analysis/profiling tools (clang++, g++,
- * clang-tidy, valgrind/callgrind, Google Benchmark, compile_commands.json)
+ * Discovers installed C++ compilers and analysis/profiling tools (clang++, g++, cl.exe,
+ * clang-tidy, valgrind/callgrind or WSL Callgrind, Google Benchmark, compile_commands.json)
  * while degrading gracefully when optional native tools are absent.
  */
 export async function detectCppToolchain(options: {
@@ -424,7 +480,8 @@ export async function detectCppToolchain(options: {
 
   let compiler: CppCompilerSpec | null = null;
   for (const cand of getCompilerPathCandidates(options.configuredCompilerPath)) {
-    const probe = await probeBinaryVersion(cand.command, ['--version'], timeoutMs);
+    const probeArgs = cand.kind === 'cl' ? [] : ['--version'];
+    const probe = await probeBinaryVersion(cand.command, probeArgs, timeoutMs);
     if (probe.ok) {
       compiler = {
         kind: cand.kind,
@@ -465,18 +522,20 @@ export async function detectCppToolchain(options: {
     }
   }
 
+  const vsBins = discoverVisualStudioBinaries();
   const tidyCmdCandidates = [
     ...(options.configuredClangTidyPath?.trim() ? [options.configuredClangTidyPath.trim()] : []),
     'clang-tidy',
     ...(isWindows() && fs.existsSync('C:\\Program Files\\LLVM\\bin\\clang-tidy.exe')
       ? ['C:\\Program Files\\LLVM\\bin\\clang-tidy.exe']
       : []),
+    ...vsBins.clangTidyPaths,
   ];
 
   let clangTidy: CppToolStatus = {
     available: false,
     installHint: isWindows()
-      ? 'Install LLVM/Clang (`winget install LLVM.LLVM`)'
+      ? 'Install LLVM/Clang (`winget install LLVM.LLVM`) or Visual Studio Clang tools'
       : 'Install clang-tidy (`sudo apt install clang-tidy`)',
     reason: 'clang-tidy not detected; built-in C++ performance linter rules will run instead.',
   };
@@ -496,10 +555,10 @@ export async function detectCppToolchain(options: {
   let callgrind: CppToolStatus = {
     available: false,
     installHint: isWindows()
-      ? 'Run under WSL/Linux (`sudo apt install valgrind`) or import a `callgrind.out` file.'
+      ? 'Install WSL with Valgrind (`wsl --install`, then `sudo apt install valgrind g++`) or import a `callgrind.out` file.'
       : 'Install Valgrind (`sudo apt install valgrind`)',
     reason: isWindows()
-      ? 'Valgrind Callgrind is not natively available on Windows; CostLens uses isolated timed execution fallback when a compiler is available.'
+      ? 'Valgrind Callgrind is not natively available on Windows (and WSL Valgrind was not detected); CostLens uses isolated timed execution fallback when a compiler is available.'
       : 'Valgrind is not installed; CostLens will use isolated timed execution fallback when a compiler is available.',
   };
 
@@ -511,6 +570,27 @@ export async function detectCppToolchain(options: {
         command: 'valgrind',
         version: extractVersionString(valProbe.output),
       };
+    }
+  } else {
+    const wslValProbe = await probeBinaryVersion('wsl', ['valgrind', '--version'], 3000);
+    if (wslValProbe.ok && /valgrind/i.test(wslValProbe.output)) {
+      const wslCompilerProbe = await probeBinaryVersion(
+        'wsl',
+        ['sh', '-c', 'command -v g++ || command -v clang++'],
+        3000
+      );
+      if (wslCompilerProbe.ok && wslCompilerProbe.output.trim()) {
+        callgrind = {
+          available: true,
+          command: 'wsl',
+          useWsl: true,
+          version: extractVersionString(wslValProbe.output),
+          reason: 'Using Valgrind Callgrind via WSL.',
+        };
+      } else {
+        callgrind.reason =
+          'WSL Valgrind detected, but g++/clang++ inside WSL was not found (`sudo apt install g++`).';
+      }
     }
   }
 

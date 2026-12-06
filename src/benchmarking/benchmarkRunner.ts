@@ -6,6 +6,7 @@ import {
   BenchmarkRunSummary,
   CorrectnessStatus,
   CostFinding,
+  OptimizationEditPreview,
   RuntimeEnvironment,
 } from '../core/findings';
 import { prepareOptimizationCandidate } from '../core/optimizationEngine';
@@ -146,6 +147,50 @@ export function buildBenchmarkMetricsFromSamples(options: {
   };
 }
 
+export function isAdvisoryOnlyEditPreview(preview?: OptimizationEditPreview): boolean {
+  if (!preview) {
+    return true;
+  }
+  const stripCommentsAndBlank = (text: string): string =>
+    text
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0 && !line.startsWith('#') && !line.startsWith('//'))
+      .join('\n');
+  return (
+    stripCommentsAndBlank(preview.originalSnippet) ===
+    stripCommentsAndBlank(preview.suggestedSnippet)
+  );
+}
+
+export function summarizeBenchmarkEntries(
+  entries: readonly BenchmarkComparisonEntry[]
+): {
+  passedCount: number;
+  failedCount: number;
+  inconclusiveCount: number;
+  improvedCount: number;
+  regressedCount: number;
+} {
+  return {
+    passedCount: entries.filter((e) => e.correctnessStatus === 'passed').length,
+    failedCount: entries.filter((e) => e.correctnessStatus === 'failed').length,
+    inconclusiveCount: entries.filter((e) => e.correctnessStatus === 'inconclusive').length,
+    improvedCount: entries.filter(
+      (e) =>
+        e.correctnessStatus === 'passed' &&
+        e.benchmark !== undefined &&
+        e.benchmark.speedupFactor > 1.05
+    ).length,
+    regressedCount: entries.filter(
+      (e) =>
+        e.correctnessStatus === 'passed' &&
+        e.benchmark !== undefined &&
+        e.benchmark.speedupFactor < 0.95
+    ).length,
+  };
+}
+
 function buildFallbackEnvironment(
   toolchain: PythonToolchainStatus,
   inputDescription: string,
@@ -222,6 +267,14 @@ export async function runPythonOptimizationBenchmark(
       'No optimization suggestion is attached to this finding.',
       ['Optimization suggestion missing.'],
       'Finding has no optimization suggestion.'
+    );
+  }
+
+  if (isAdvisoryOnlyEditPreview(finding.optimization.editPreview)) {
+    return makeFailure(
+      'inconclusive',
+      'Optimization preview is advisory/comment-only (no executable code change); benchmarking skipped to avoid measuring unchanged code.',
+      ['Guidance/comment-only rules require manual refactoring before benchmarking.']
     );
   }
 
@@ -570,18 +623,13 @@ export async function benchmarkOptimizationBatch(options: {
     };
   });
 
-  const passedCount = entries.filter((e) => e.correctnessStatus === 'passed').length;
-  const failedCount = entries.filter((e) => e.correctnessStatus === 'failed').length;
-  const inconclusiveCount = entries.filter((e) => e.correctnessStatus === 'inconclusive').length;
-  const improvedCount = entries.filter(
-    (e) =>
-      e.correctnessStatus === 'passed' &&
-      e.benchmark !== undefined &&
-      e.benchmark.speedupFactor > 1.05
-  ).length;
-  const regressedCount = entries.filter(
-    (e) => e.benchmark !== undefined && e.benchmark.speedupFactor < 0.95
-  ).length;
+  const {
+    passedCount,
+    failedCount,
+    inconclusiveCount,
+    improvedCount,
+    regressedCount,
+  } = summarizeBenchmarkEntries(entries);
 
   const summary: BenchmarkRunSummary = {
     benchmarkedAt: new Date().toISOString(),
