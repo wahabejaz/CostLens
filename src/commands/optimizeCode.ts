@@ -229,6 +229,11 @@ export async function runOptimizeFunctionCommand(
     `CostLens [${evidenceTag}]: ${opt.title}` +
     (opt.expectedComplexityDelta ? ` (${opt.expectedComplexityDelta})` : '') +
     (caveatSummary ? ` — Note: ${caveatSummary}` : '');
+  const canBenchmark = Boolean(
+    extensionPath &&
+      snapshot.scanSummary &&
+      (finding.language === 'python' || finding.language === 'cpp')
+  );
 
   if (opt.correctnessStatus !== 'unverified' && opt.benchmark) {
     confirmMessage +=
@@ -236,23 +241,45 @@ export async function runOptimizeFunctionCommand(
       `${opt.benchmark.originalMedianMs.toFixed(2)} ms → ${opt.benchmark.optimizedMedianMs.toFixed(2)} ms (${opt.benchmark.speedupFactor.toFixed(2)}x)`;
   }
 
-  const canBenchmark = Boolean(
-    extensionPath &&
-      snapshot.scanSummary &&
-      (finding.language === 'python' || finding.language === 'cpp')
-  );
-  let choice = canBenchmark
-    ? await vscode.window.showInformationMessage(
-        confirmMessage,
-        'Accept & Apply',
-        'Verify & Benchmark',
-        'Reject'
-      )
-    : await vscode.window.showInformationMessage(
-        confirmMessage,
-        'Accept & Apply',
-        'Reject'
+  if (opt.correctnessStatus === 'failed') {
+    const failedDetail = opt.correctnessDetails ? ` (${opt.correctnessDetails})` : '';
+    const failedChoice = await vscode.window.showErrorMessage(
+      `CostLens: Cannot apply "${opt.title}" — correctness verification FAILED${failedDetail}.`,
+      ...(canBenchmark ? ['Verify & Benchmark'] : []),
+      'Open Report C',
+      'Reject'
+    );
+    if (failedChoice === 'Open Report C') {
+      await vscode.commands.executeCommand('costlens.generateComparisonReport');
+      candidateProvider.clearCandidate(candidateUri);
+      return false;
+    }
+    if (failedChoice !== 'Verify & Benchmark') {
+      candidateProvider.clearCandidate(candidateUri);
+      logger.info(
+        `Blocked applying failed CostLens optimization (${opt.ruleId}) for ${finding.relativePath}:${finding.range.start.line}.`
       );
+      return false;
+    }
+  }
+
+  let choice: string | undefined;
+  if (opt.correctnessStatus === 'failed') {
+    choice = 'Verify & Benchmark';
+  } else {
+    choice = canBenchmark
+      ? await vscode.window.showInformationMessage(
+          confirmMessage,
+          'Accept & Apply',
+          'Verify & Benchmark',
+          'Reject'
+        )
+      : await vscode.window.showInformationMessage(
+          confirmMessage,
+          'Accept & Apply',
+          'Reject'
+        );
+  }
 
   if (choice === 'Verify & Benchmark' && snapshot.scanSummary && extensionPath) {
     const langFiles = snapshot.scanSummary.files.filter((f) => f.language === finding.language);
@@ -271,25 +298,33 @@ export async function runOptimizeFunctionCommand(
       );
       if (benchResult) {
         const benchSummaryText = formatBenchmarkSummaryToast(finding, benchResult);
-        const warningPrefix =
-          benchResult.correctnessStatus === 'failed'
-            ? 'WARNING — Correctness check FAILED! '
-            : '';
-        const postBenchChoice = await vscode.window.showInformationMessage(
-          `${warningPrefix}${benchSummaryText}`,
-          'Accept & Apply',
-          'Open Report C',
-          'Reject'
-        );
-        if (postBenchChoice === 'Open Report C') {
-          await vscode.commands.executeCommand('costlens.generateComparisonReport');
-          choice = await vscode.window.showInformationMessage(
-            `${warningPrefix}Apply "${opt.title}" to ${finding.relativePath}?`,
-            'Accept & Apply',
+        if (benchResult.correctnessStatus === 'failed') {
+          const failedPostChoice = await vscode.window.showErrorMessage(
+            `ERROR — Correctness check FAILED! Apply is blocked. ${benchSummaryText}`,
+            'Open Report C',
             'Reject'
           );
+          if (failedPostChoice === 'Open Report C') {
+            await vscode.commands.executeCommand('costlens.generateComparisonReport');
+          }
+          choice = 'Reject';
         } else {
-          choice = postBenchChoice;
+          const postBenchChoice = await vscode.window.showInformationMessage(
+            benchSummaryText,
+            'Accept & Apply',
+            'Open Report C',
+            'Reject'
+          );
+          if (postBenchChoice === 'Open Report C') {
+            await vscode.commands.executeCommand('costlens.generateComparisonReport');
+            choice = await vscode.window.showInformationMessage(
+              `Apply "${opt.title}" to ${finding.relativePath}?`,
+              'Accept & Apply',
+              'Reject'
+            );
+          } else {
+            choice = postBenchChoice;
+          }
         }
       } else {
         choice = 'Reject';
@@ -297,6 +332,16 @@ export async function runOptimizeFunctionCommand(
     } else {
       choice = 'Reject';
     }
+  }
+
+  // Final guard: never apply a candidate whose latest correctness status is failed
+  const latestFinding = store.getSnapshot().findings.find((f) => f.id === finding.id);
+  if (latestFinding?.optimization?.correctnessStatus === 'failed') {
+    candidateProvider.clearCandidate(candidateUri);
+    logger.warn(
+      `Blocked applying optimization (${opt.ruleId}) for ${finding.relativePath}:${finding.range.start.line} because correctness verification failed.`
+    );
+    return false;
   }
 
   if (choice !== 'Accept & Apply') {
