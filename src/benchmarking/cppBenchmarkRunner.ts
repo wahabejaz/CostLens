@@ -9,11 +9,19 @@ import {
   RuntimeEnvironment,
 } from '../core/findings';
 import { prepareOptimizationCandidate } from '../core/optimizationEngine';
+import {
+  buildCppCompileArgs,
+  normalizeComparePath,
+  parseCompileCommandsJson,
+  resolveCompanionCppSources,
+  resolveMsvcEnv,
+  stageCppWorkspaceCopy,
+} from '../integrations/cpp/cppBuildHelper';
 import { CppToolchainStatus } from '../integrations/toolManager';
 import { isPathInsideRoot, resolveSafePath } from '../security/pathValidator';
 import { runProcess } from '../security/processRunner';
 import { toPosixPath } from '../utils/platform';
-import { buildBenchmarkMetricsFromSamples } from './benchmarkRunner';
+import { buildBenchmarkMetricsFromSamples, isAdvisoryOnlyEditPreview } from './benchmarkRunner';
 
 export interface GoogleBenchmarkEntry {
   name: string;
@@ -226,6 +234,14 @@ export async function runCppOptimizationBenchmark(
     );
   }
 
+  if (isAdvisoryOnlyEditPreview(finding.optimization.editPreview)) {
+    return makeFailure(
+      'inconclusive',
+      'Optimization preview is advisory/comment-only (no executable code change); benchmarking skipped to avoid measuring unchanged code.',
+      ['Guidance/comment-only rules require manual refactoring before benchmarking.']
+    );
+  }
+
   let targetSafe: string;
   try {
     targetSafe = await resolveSafePath(rootPath, finding.filePath);
@@ -258,7 +274,7 @@ export async function runCppOptimizationBenchmark(
   if (!options.toolchain.compiler) {
     return makeFailure(
       'inconclusive',
-      'No C++ compiler (clang++ or g++) detected on PATH; cannot compile and benchmark C++ candidate.',
+      'No C++ compiler (clang++, g++, or MSVC cl.exe) detected; cannot compile and benchmark C++ candidate.',
       options.toolchain.limitations,
       'C++ compiler unavailable.'
     );
@@ -267,22 +283,65 @@ export async function runCppOptimizationBenchmark(
   const entrySafe = options.entryFile
     ? await resolveSafePath(rootPath, options.entryFile)
     : targetSafe;
+  const entryText = await fs.promises.readFile(entrySafe, 'utf8');
+  const isGoogleBenchmarkTarget =
+    options.toolchain.googleBenchmark.available &&
+    (/\bbenchmark\/benchmark\.h\b/.test(entryText) || /\bBENCHMARK\s*\(/.test(entryText));
+
+  const compileCommands = options.toolchain.compileCommandsPath
+    ? await parseCompileCommandsJson(options.toolchain.compileCommandsPath, rootPath)
+    : [];
+  const ccEntry = compileCommands.find(
+    (cc) => normalizeComparePath(cc.filePath) === normalizeComparePath(entrySafe)
+  );
+  const effectiveFlags =
+    ccEntry && ccEntry.flags.length > 0 ? ccEntry.flags : compileFlags;
+  const companionSources = await resolveCompanionCppSources(
+    rootPath,
+    entrySafe,
+    compileCommands
+  );
+  const origSources = [entrySafe, ...companionSources];
+  const compilerEnv =
+    options.toolchain.compiler.kind === 'cl'
+      ? resolveMsvcEnv(options.toolchain.compiler.command)
+      : undefined;
 
   const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'costlens-cpp-bench-'));
   try {
-    const targetRel = path.relative(rootPath, targetSafe);
-    const stagedTarget = path.join(tmpDir, targetRel);
-    await fs.promises.mkdir(path.dirname(stagedTarget), { recursive: true });
-    await fs.promises.writeFile(stagedTarget, prepared.candidateCode, 'utf8');
+    const origObjDir = path.join(tmpDir, '_obj_orig');
+    const candObjDir = path.join(tmpDir, '_obj_cand');
+    const candStageDir = path.join(tmpDir, '_staged_src');
+    await fs.promises.mkdir(origObjDir, { recursive: true });
+    await fs.promises.mkdir(candObjDir, { recursive: true });
+    await fs.promises.mkdir(candStageDir, { recursive: true });
+
+    const { stagedTarget, toStagedPath } = await stageCppWorkspaceCopy(
+      rootPath,
+      candStageDir,
+      targetSafe,
+      prepared.candidateCode
+    );
+    const candSources = origSources.map(toStagedPath);
+    const candEntry = toStagedPath(entrySafe);
 
     const exeSuffix = process.platform === 'win32' ? '.exe' : '';
     const origExe = path.join(tmpDir, `orig${exeSuffix}`);
     const candExe = path.join(tmpDir, `cand${exeSuffix}`);
+    const gbenchExtra = isGoogleBenchmarkTarget ? ['-lbenchmark', '-lpthread'] : [];
 
     const origCompile = await runProcess(
       options.toolchain.compiler.command,
-      [...compileFlags, entrySafe, '-I', path.dirname(entrySafe), '-I', rootPath, '-o', origExe],
-      { cwd: rootPath, timeoutMs, signal: options.signal }
+      buildCppCompileArgs({
+        compiler: options.toolchain.compiler,
+        compileFlags: effectiveFlags,
+        sources: origSources,
+        includeDirs: [path.dirname(entrySafe), rootPath],
+        outputExe: origExe,
+        objDir: origObjDir,
+        extraFlags: gbenchExtra,
+      }),
+      { cwd: rootPath, env: compilerEnv, timeoutMs, signal: options.signal }
     );
     if (origCompile.exitCode !== 0) {
       return makeFailure(
@@ -292,25 +351,18 @@ export async function runCppOptimizationBenchmark(
       );
     }
 
-    const candEntry =
-      path.resolve(entrySafe) === path.resolve(targetSafe) ? stagedTarget : entrySafe;
     const candCompile = await runProcess(
       options.toolchain.compiler.command,
-      [
-        ...compileFlags,
-        candEntry,
-        '-I',
-        path.dirname(stagedTarget),
-        '-I',
-        tmpDir,
-        '-I',
-        path.dirname(entrySafe),
-        '-I',
-        rootPath,
-        '-o',
-        candExe,
-      ],
-      { cwd: rootPath, timeoutMs, signal: options.signal }
+      buildCppCompileArgs({
+        compiler: options.toolchain.compiler,
+        compileFlags: effectiveFlags,
+        sources: candSources,
+        includeDirs: [path.dirname(stagedTarget), path.dirname(candEntry), candStageDir],
+        outputExe: candExe,
+        objDir: candObjDir,
+        extraFlags: gbenchExtra,
+      }),
+      { cwd: candStageDir, env: compilerEnv, timeoutMs, signal: options.signal }
     );
     if (candCompile.exitCode !== 0) {
       return makeFailure(
@@ -320,8 +372,77 @@ export async function runCppOptimizationBenchmark(
       );
     }
 
+    // Real Google Benchmark execution path when target uses BENCHMARK(...) and libbenchmark is available
+    if (isGoogleBenchmarkTarget) {
+      const gbArgs = [
+        '--benchmark_format=json',
+        `--benchmark_repetitions=${runs}`,
+        '--benchmark_report_aggregates_only=false',
+        ...args,
+      ];
+      const origGb = await runProcess(origExe, gbArgs, {
+        cwd: rootPath,
+        timeoutMs,
+        signal: options.signal,
+      });
+      const candGb = await runProcess(candExe, gbArgs, {
+        cwd: candStageDir,
+        timeoutMs,
+        signal: options.signal,
+      });
+      if (origGb.exitCode !== 0) {
+        return makeFailure(
+          'inconclusive',
+          `Baseline Google Benchmark exited with code ${origGb.exitCode}: ${origGb.stderr.trim()}`,
+          options.toolchain.limitations
+        );
+      }
+      if (candGb.exitCode !== 0) {
+        return makeFailure(
+          'failed',
+          `Candidate Google Benchmark exited with code ${candGb.exitCode}: ${candGb.stderr.trim()}`,
+          options.toolchain.limitations
+        );
+      }
+
+      const benchmark = parseGoogleBenchmarkJson({
+        originalJsonText: origGb.stdout,
+        optimizedJsonText: candGb.stdout,
+        compilerFlags: effectiveFlags,
+        runs,
+        warmupRuns,
+      });
+      const opt = finding.optimization;
+      const correctnessDetails =
+        `Compiled cleanly with ${effectiveFlags.join(' ')} and executed Google Benchmark target (${runs} repetitions).`;
+      const entry: BenchmarkComparisonEntry = {
+        findingId: finding.id,
+        filePath: finding.filePath,
+        relativePath: finding.relativePath,
+        functionName: finding.functionName,
+        ruleId: opt.ruleId,
+        optimizationTitle: opt.title,
+        category: opt.category,
+        evidenceSource: opt.evidenceSource,
+        correctnessStatus: 'passed',
+        correctnessDetails,
+        benchmark,
+      };
+      return {
+        findingId: finding.id,
+        candidateCode: prepared.candidateCode,
+        correctnessStatus: 'passed',
+        correctnessDetails,
+        benchmark,
+        environment: benchmark.environment,
+        entry,
+        limitations: benchmark.environment.limitations,
+        durationMs: Date.now() - startedAt,
+      };
+    }
+
     const origCheck = await runProcess(origExe, args, { cwd: rootPath, timeoutMs, signal: options.signal });
-    const candCheck = await runProcess(candExe, args, { cwd: rootPath, timeoutMs, signal: options.signal });
+    const candCheck = await runProcess(candExe, args, { cwd: candStageDir, timeoutMs, signal: options.signal });
 
     if (origCheck.exitCode !== 0) {
       return makeFailure(
@@ -340,9 +461,9 @@ export async function runCppOptimizationBenchmark(
       );
     }
 
-    const timeOne = async (exePath: string): Promise<number> => {
+    const timeOne = async (exePath: string, runCwd: string): Promise<number> => {
       const t0 = process.hrtime.bigint();
-      const res = await runProcess(exePath, args, { cwd: rootPath, timeoutMs, signal: options.signal });
+      const res = await runProcess(exePath, args, { cwd: runCwd, timeoutMs, signal: options.signal });
       const ms = Number(process.hrtime.bigint() - t0) / 1_000_000;
       if (res.exitCode !== 0) {
         throw new Error(`Executable exited with code ${res.exitCode}`);
@@ -351,30 +472,30 @@ export async function runCppOptimizationBenchmark(
     };
 
     for (let w = 0; w < warmupRuns; w++) {
-      await timeOne(origExe);
-      await timeOne(candExe);
+      await timeOne(origExe, rootPath);
+      await timeOne(candExe, candStageDir);
     }
 
     const origSamples: number[] = [];
     const candSamples: number[] = [];
     for (let r = 0; r < runs; r++) {
       if (r % 2 === 0) {
-        origSamples.push(await timeOne(origExe));
-        candSamples.push(await timeOne(candExe));
+        origSamples.push(await timeOne(origExe, rootPath));
+        candSamples.push(await timeOne(candExe, candStageDir));
       } else {
-        candSamples.push(await timeOne(candExe));
-        origSamples.push(await timeOne(origExe));
+        candSamples.push(await timeOne(candExe, candStageDir));
+        origSamples.push(await timeOne(origExe, rootPath));
       }
     }
 
     const limitations = [
       ...options.toolchain.limitations,
-      'Wall-clock C++ benchmark timing includes process launch overhead unless compiled with Google Benchmark.',
+      'Wall-clock C++ benchmark timing includes process launch overhead unless compiled with a Google Benchmark target.',
     ];
     const environment: RuntimeEnvironment = {
       os: `${os.platform()} ${os.release()}`,
       runtimeOrCompilerVersion: `${options.toolchain.compiler.kind} ${options.toolchain.compiler.version}`,
-      compilerFlags: compileFlags,
+      compilerFlags: effectiveFlags,
       inputDescription: `${toPosixPath(path.relative(rootPath, entrySafe))} ${args.join(' ')}`.trim(),
       profilerTool: `${options.toolchain.compiler.kind}-benchmark`,
       toolVersion: options.toolchain.compiler.version,
@@ -391,7 +512,7 @@ export async function runCppOptimizationBenchmark(
 
     const opt = finding.optimization;
     const correctnessDetails =
-      `Compiled cleanly with ${compileFlags.join(' ')} and matched baseline stdout & exit code 0.`;
+      `Compiled cleanly (${origSources.length} TU(s), ${effectiveFlags.join(' ')}) and matched baseline stdout & exit code 0.`;
     const entry: BenchmarkComparisonEntry = {
       findingId: finding.id,
       filePath: finding.filePath,

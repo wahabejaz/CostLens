@@ -15,6 +15,7 @@ let mockOpenDocs: Array<{
   save: () => Promise<boolean>;
 }> = [];
 let nextInfoResponse: string | undefined;
+let errorMessagesShown: Array<{ message: string; buttons: string[] }> = [];
 let applyEditCalls: unknown[] = [];
 
 const vscodeMock = {
@@ -160,7 +161,10 @@ const vscodeMock = {
     onDidChangeActiveTextEditor: () => ({ dispose: () => {} }),
     showWarningMessage: () => Promise.resolve(undefined),
     showInformationMessage: () => Promise.resolve(nextInfoResponse),
-    showErrorMessage: () => Promise.resolve(undefined),
+    showErrorMessage: (message: string, ...buttons: string[]) => {
+      errorMessagesShown.push({ message, buttons });
+      return Promise.resolve(undefined);
+    },
     showQuickPick: () => Promise.resolve(undefined),
   },
   commands: {
@@ -722,6 +726,46 @@ describe('VS Code Providers & Extension Activation', () => {
     assert.ok(executedCommands.some((c) => c.command === 'vscode.diff'));
     assert.strictEqual(applyEditCalls.length, 1);
     assert.strictEqual(savedCount, 1);
+
+    // Phase 5 audit fix: block Accept & Apply whenever correctnessStatus === 'failed'
+    store.recordFindingBenchmark(
+      'opt-1',
+      {
+        correctnessStatus: 'failed',
+        correctnessDetails: 'Output mismatch on test_case_1',
+        benchmark: undefined,
+      },
+      {
+        findingId: 'opt-1',
+        filePath,
+        relativePath: 'opt_demo.py',
+        functionName: 'sum_squares',
+        ruleId: 'py-opt-generator-expr',
+        optimizationTitle: enriched.optimization!.title,
+        category: 'memory',
+        evidenceSource: 'static-estimate',
+        correctnessStatus: 'failed',
+        correctnessDetails: 'Output mismatch on test_case_1',
+      },
+      {
+        durationMs: 50,
+        entryRelativePath: 'opt_demo.py',
+        runs: 3,
+        warmupRuns: 1,
+        environment: env,
+        limitations: [],
+      }
+    );
+    applyEditCalls = [];
+    errorMessagesShown = [];
+    nextInfoResponse = 'Accept & Apply';
+    const blockedOk = await runOptimizeFunctionCommand(store, silentLogger, candidateProvider, 'opt-1');
+    assert.strictEqual(blockedOk, false);
+    assert.strictEqual(applyEditCalls.length, 0);
+    assert.strictEqual(savedCount, 1);
+    assert.strictEqual(errorMessagesShown.length, 1);
+    assert.ok(errorMessagesShown[0].message.includes('FAILED'));
+    assert.ok(!errorMessagesShown[0].buttons.includes('Accept & Apply'));
 
     mockOpenDocs = [];
     candidateProvider.dispose();

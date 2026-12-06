@@ -10,6 +10,15 @@ import { isPathInsideRoot, resolveSafePath } from '../../security/pathValidator'
 import { runProcess } from '../../security/processRunner';
 import { toPosixPath } from '../../utils/platform';
 import { CppToolchainStatus } from '../toolManager';
+import {
+  buildCppCompileArgs,
+  fromWslPath,
+  normalizeComparePath,
+  parseCompileCommandsJson,
+  resolveCompanionCppSources,
+  resolveMsvcEnv,
+  toWslPath,
+} from './cppBuildHelper';
 
 export interface CppRuntimeProfilingOptions {
   rootPath: string;
@@ -125,11 +134,13 @@ export function parseCallgrindOutput(
       continue;
     }
     if (line.startsWith('fl=')) {
-      currentFile = resolveIndexed(line.slice(3), fileIds);
+      const raw = resolveIndexed(line.slice(3), fileIds);
+      currentFile = fromWslPath(raw);
       continue;
     }
     if (line.startsWith('fi=') || line.startsWith('fe=')) {
-      currentFile = resolveIndexed(line.slice(3), fileIds) || currentFile;
+      const raw = resolveIndexed(line.slice(3), fileIds);
+      currentFile = (raw ? fromWslPath(raw) : '') || currentFile;
       continue;
     }
     if (line.startsWith('fn=')) {
@@ -138,7 +149,8 @@ export function parseCallgrindOutput(
       continue;
     }
     if (line.startsWith('cfi=')) {
-      pendingCalleeFile = resolveIndexed(line.slice(4), fileIds);
+      const raw = resolveIndexed(line.slice(4), fileIds);
+      pendingCalleeFile = raw ? fromWslPath(raw) : '';
       continue;
     }
     if (line.startsWith('cfn=')) {
@@ -282,30 +294,100 @@ export async function runCppRuntimeProfiler(
     });
   }
 
-  if (!options.toolchain.compiler) {
+  if (!options.toolchain.compiler && !options.toolchain.callgrind.useWsl) {
     throw new Error(
-      'No C++ compiler (clang++ or g++) was found on PATH to compile and profile C++ code.'
+      'No C++ compiler (clang++, g++, or MSVC cl.exe) was found to compile and profile C++ code.'
     );
   }
 
+  const compileCommands = options.toolchain.compileCommandsPath
+    ? await parseCompileCommandsJson(options.toolchain.compileCommandsPath, rootPath)
+    : [];
+  const ccEntry = compileCommands.find(
+    (cc) => normalizeComparePath(cc.filePath) === normalizeComparePath(entrySafe)
+  );
+  const effectiveFlags =
+    ccEntry && ccEntry.flags.length > 0 ? ccEntry.flags : compileFlags;
+  const companionSources = await resolveCompanionCppSources(
+    rootPath,
+    entrySafe,
+    compileCommands
+  );
+  const allSources = [entrySafe, ...companionSources];
+
   const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'costlens-cpp-prof-'));
   try {
+    // WSL Callgrind path on Windows when WSL + valgrind + g++ are installed
+    if (options.toolchain.callgrind.available && options.toolchain.callgrind.useWsl) {
+      const wslExe = toWslPath(path.join(tmpDir, 'costlens_target_wsl'));
+      const wslCgOut = toWslPath(path.join(tmpDir, 'callgrind.out'));
+      const wslSources = allSources.map(toWslPath);
+      const wslFlags = effectiveFlags.filter((f) => !f.startsWith('/'));
+      const wslCompile = await runProcess(
+        'wsl',
+        [
+          'g++',
+          ...wslFlags,
+          '-g',
+          '-I',
+          toWslPath(path.dirname(entrySafe)),
+          '-I',
+          toWslPath(rootPath),
+          ...wslSources,
+          '-o',
+          wslExe,
+        ],
+        { cwd: rootPath, timeoutMs, signal: options.signal }
+      );
+      if (wslCompile.exitCode === 0) {
+        const started = process.hrtime.bigint();
+        const valRes = await runProcess(
+          'wsl',
+          ['valgrind', '--tool=callgrind', `--callgrind-out-file=${wslCgOut}`, wslExe, ...args],
+          { cwd: rootPath, timeoutMs, signal: options.signal }
+        );
+        const wallMs = Number(process.hrtime.bigint() - started) / 1_000_000;
+        const winCgOut = path.join(tmpDir, 'callgrind.out');
+        if (valRes.exitCode === 0 && fs.existsSync(winCgOut)) {
+          const cgText = await fs.promises.readFile(winCgOut, 'utf8');
+          return parseCallgrindOutput(cgText, {
+            rootPath,
+            entryFile: entrySafe,
+            compilerFlags: [...wslFlags, '-g'],
+            bottleneckCpuThresholdPercent: options.bottleneckCpuThresholdPercent,
+            measuredWallMs: wallMs,
+            toolVersion: `${options.toolchain.callgrind.version} (WSL)`,
+            limitations: options.toolchain.limitations,
+          });
+        }
+      }
+    }
+
+    if (!options.toolchain.compiler) {
+      throw new Error(
+        'No native C++ compiler (clang++, g++, or MSVC cl.exe) was found to compile and profile C++ code.'
+      );
+    }
+
     const exeName = process.platform === 'win32' ? 'costlens_target.exe' : 'costlens_target';
     const exePath = path.join(tmpDir, exeName);
-    const compileArgs = [
-      ...compileFlags,
-      '-g',
-      entrySafe,
-      '-I',
-      path.dirname(entrySafe),
-      '-I',
-      rootPath,
-      '-o',
-      exePath,
-    ];
+    const compilerEnv =
+      options.toolchain.compiler.kind === 'cl'
+        ? resolveMsvcEnv(options.toolchain.compiler.command)
+        : undefined;
+    const compileArgs = buildCppCompileArgs({
+      compiler: options.toolchain.compiler,
+      compileFlags: effectiveFlags,
+      sources: allSources,
+      includeDirs: [path.dirname(entrySafe), rootPath],
+      outputExe: exePath,
+      objDir: tmpDir,
+      extraFlags: ['-g'],
+    });
 
     const compileRes = await runProcess(options.toolchain.compiler.command, compileArgs, {
       cwd: rootPath,
+      env: compilerEnv,
       timeoutMs,
       signal: options.signal,
     });
@@ -316,7 +398,11 @@ export async function runCppRuntimeProfiler(
       );
     }
 
-    if (options.toolchain.callgrind.available && options.toolchain.callgrind.command) {
+    if (
+      options.toolchain.callgrind.available &&
+      options.toolchain.callgrind.command &&
+      !options.toolchain.callgrind.useWsl
+    ) {
       const cgOutPath = path.join(tmpDir, 'callgrind.out');
       const started = process.hrtime.bigint();
       const valRes = await runProcess(
@@ -334,7 +420,7 @@ export async function runCppRuntimeProfiler(
         return parseCallgrindOutput(cgText, {
           rootPath,
           entryFile: entrySafe,
-          compilerFlags: [...compileFlags, '-g'],
+          compilerFlags: [...effectiveFlags, '-g'],
           bottleneckCpuThresholdPercent: options.bottleneckCpuThresholdPercent,
           measuredWallMs: wallMs,
           toolVersion: options.toolchain.callgrind.version,
@@ -366,7 +452,7 @@ export async function runCppRuntimeProfiler(
     const environment: RuntimeEnvironment = {
       os: `${os.platform()} ${os.release()}`,
       runtimeOrCompilerVersion: `${options.toolchain.compiler.kind} ${options.toolchain.compiler.version}`,
-      compilerFlags: [...compileFlags, '-g'],
+      compilerFlags: effectiveFlags,
       inputDescription: `${toPosixPath(path.relative(rootPath, entrySafe))} ${args.join(' ')}`.trim(),
       profilerTool: `${options.toolchain.compiler.kind}-wallclock`,
       toolVersion: options.toolchain.compiler.version,
