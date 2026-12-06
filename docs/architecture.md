@@ -10,9 +10,9 @@ Its central design rule is **separation of concerns**:
 3. **Tool Integrations** (`src/integrations/`) isolate language-specific external tools:
    - `toolManager.ts` probes Python interpreters (`costlens.pythonPath`, project `.venv`/`venv`/`env`, and system Python) and resolves optional static tools like `radon` across fallback interpreters when absent from a project's virtual environment, providing actionable install guidance when unavailable everywhere.
    - `src/integrations/python/pythonStaticAnalyzer.ts` bridges to `python/ast_analyzer.py` and `python/radon_adapter.py` via stdin/stdout JSON.
-   - `src/integrations/cpp/` (Phase 6) will house Clang/clang-tidy/Callgrind/Google Benchmark adapters.
-4. **Core Intelligence** (`src/core/`) normalizes tool outputs into the Unified Internal Representation (`CostFinding`) in `findings.ts` and performs cost modeling (`costModel.ts`), static/runtime correlation (Phase 3), and optimization selection (Phase 4).
-5. **Benchmarking & Reporting** (`src/benchmarking/`, `src/reporting/`) generate Report A (Pre-Execution), Report B (Post-Execution), and Report C (Optimization Comparison) with safe HTML escaping.
+   - `src/integrations/cpp/` houses Clang AST / `clang-tidy` / built-in structural static analysis (`cppStaticAnalyzer.ts`) and Callgrind / isolated temp-build runtime profiling (`cppRuntimeProfiler.ts`).
+4. **Core Intelligence** (`src/core/`) normalizes tool outputs into the Unified Internal Representation (`CostFinding`) in `findings.ts` and performs cost modeling (`costModel.ts`), static/runtime correlation (`correlation.ts`), and optimization selection (`optimizationEngine.ts`).
+5. **Benchmarking & Reporting** (`src/benchmarking/`, `python/benchmark_runner.py`, `src/reporting/`) verify candidate correctness (`pytest`/`unittest` + workload equivalence) and run controlled before/after benchmarks purely in memory to generate Report A (Pre-Execution), Report B (Post-Execution), and Report C (Optimization Comparison) with safe HTML escaping.
 6. **Security & Process Isolation** (`src/security/`) prevent path traversal and shell command injection and enforce execution timeouts.
 
 ## Unified Internal Representation (`src/core/findings.ts`)

@@ -616,6 +616,75 @@ describe('VS Code Providers & Extension Activation', () => {
     );
     assert.ok(actions.some((a) => a.kind === vscodeMock.CodeActionKind.QuickFix && a.title.includes('Optimize This Function')));
     assert.ok(actions.some((a) => a.kind === vscodeMock.CodeActionKind.RefactorRewrite && a.title.includes('Review Optimization Diff')));
+    assert.ok(actions.some((a) => a.kind === vscodeMock.CodeActionKind.RefactorRewrite && a.title.includes('Verify & Benchmark')));
+
+    // Phase 5: recording benchmark updates Dashboard, CodeLens, and Hover
+    const env = {
+      os: 'test-os',
+      runtimeOrCompilerVersion: 'Python 3.12',
+      inputDescription: 'opt_demo.py',
+      profilerTool: 'costlens-benchmark-runner',
+      toolVersion: '1.0',
+      limitations: [],
+    };
+    const bench = {
+      runs: 5,
+      warmupRuns: 2,
+      originalMedianMs: 20,
+      optimizedMedianMs: 4,
+      speedupFactor: 5,
+      memoryDeltaBytes: -4096,
+      environment: env,
+    };
+    store.recordFindingBenchmark(
+      'opt-1',
+      {
+        correctnessStatus: 'passed',
+        correctnessDetails: 'Output matched',
+        benchmark: bench,
+      },
+      {
+        findingId: 'opt-1',
+        filePath,
+        relativePath: 'opt_demo.py',
+        functionName: 'sum_squares',
+        ruleId: 'py-opt-generator-expr',
+        optimizationTitle: enriched.optimization!.title,
+        category: 'memory',
+        evidenceSource: 'static-estimate',
+        correctnessStatus: 'passed',
+        correctnessDetails: 'Output matched',
+        benchmark: bench,
+      },
+      {
+        durationMs: 120,
+        entryRelativePath: 'opt_demo.py',
+        runs: 5,
+        warmupRuns: 2,
+        environment: env,
+        limitations: [],
+      }
+    );
+
+    const benchDash = dashboard.getChildren();
+    assert.ok(
+      benchDash.some(
+        (i) =>
+          i.label === 'Verified Optimizations' &&
+          typeof i.description === 'string' &&
+          i.description.includes('1/1 passed')
+      )
+    );
+    assert.ok(benchDash.some((i) => i.label === 'Best Verified Speedup' && i.description === '5.00x'));
+
+    const benchLenses = lensProvider.provideCodeLenses(mockDoc);
+    assert.ok((benchLenses[1].command?.title ?? '').includes('PASSED 5.00x'));
+
+    const benchHover = hoverProvider.provideHover(mockDoc, new vscodeMock.Position(1, 15) as never);
+    const benchHoverMd = (benchHover?.contents as unknown as { value: string }).value;
+    assert.ok(benchHoverMd.includes('Correctness Verification'));
+    assert.ok(benchHoverMd.includes('Controlled Benchmark (Report C)'));
+    assert.ok(benchHoverMd.includes('5.00x'));
 
     // Safe Reject workflow: opens vscode.diff and leaves files untouched
     const lines = sourceText.split('\n');
