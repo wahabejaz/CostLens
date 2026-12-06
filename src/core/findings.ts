@@ -98,17 +98,48 @@ export interface BenchmarkMetrics {
   environment: RuntimeEnvironment;
 }
 
-export interface OptimizationInfo {
+export type OptimizationCategory =
+  | 'algorithmic'
+  | 'data-structure'
+  | 'memory'
+  | 'loop-hoisting'
+  | 'structure';
+
+export type EvidenceSource = 'profiler-confirmed' | 'static-estimate';
+
+export interface OptimizationEditPreview {
+  filePath: string;
+  targetRange: SourceRange;
+  originalSnippet: string;
+  suggestedSnippet: string;
+  isSafeAutoApply: boolean;
+  /** Optional module-level import line required by suggestedSnippet (e.g. 'import functools'). */
+  requiredImport?: string;
+}
+
+export interface OptimizationSuggestion {
   ruleId: string;
+  title: string;
   strategyTitle: string;
+  category: OptimizationCategory;
+  rationale: string;
   explanation: string;
+  expectedComplexityDelta?: string;
+  priorityScore: number;
+  confidence: ConfidenceLevel;
+  evidenceSource: EvidenceSource;
   assumptions: string[];
+  behaviorPreservationNotes: string[];
+  edgeCaseWarnings: string[];
+  editPreview?: OptimizationEditPreview;
   candidateFilePath?: string;
   candidateCode?: string;
   correctnessStatus: CorrectnessStatus;
   correctnessDetails?: string;
   benchmark?: BenchmarkMetrics;
 }
+
+export type OptimizationInfo = OptimizationSuggestion;
 
 /**
  * Unified Internal Representation (IR) for both Python and C++ findings.
@@ -130,7 +161,7 @@ export interface CostFinding {
   staticMetrics?: StaticMetrics;
   runtimeMetrics?: RuntimeMetrics;
   correlation?: CorrelationInfo;
-  optimization?: OptimizationInfo;
+  optimization?: OptimizationSuggestion;
 }
 
 export interface ScannedFileInfo {

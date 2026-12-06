@@ -75,6 +75,11 @@
         "icon": "$(graph)"
       },
       {
+        "command": "costlens.optimizeFunction",
+        "title": "CostLens: Optimize This Function",
+        "icon": "$(wand)"
+      },
+      {
         "command": "costlens.refreshDashboard",
         "title": "CostLens: Refresh Dashboard",
         "icon": "$(refresh)"
@@ -135,6 +140,13 @@
           "command": "costlens.clearResults",
           "when": "view == costlens.findings",
           "group": "navigation@1"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "costlens.optimizeFunction",
+          "when": "view == costlens.findings && viewItem == costlens.optimizableFinding",
+          "group": "inline"
         }
       ]
     },

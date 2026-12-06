@@ -14,6 +14,7 @@ suite('CostLens Extension Integration Suite', () => {
     assert.ok(commands.includes('costlens.generatePreReport'), 'costlens.generatePreReport should be registered');
     assert.ok(commands.includes('costlens.profileProject'), 'costlens.profileProject should be registered');
     assert.ok(commands.includes('costlens.generatePostReport'), 'costlens.generatePostReport should be registered');
+    assert.ok(commands.includes('costlens.optimizeFunction'), 'costlens.optimizeFunction should be registered');
     assert.ok(commands.includes('costlens.refreshDashboard'), 'costlens.refreshDashboard should be registered');
     assert.ok(commands.includes('costlens.clearResults'), 'costlens.clearResults should be registered');
     assert.ok(commands.includes('costlens.openSettings'), 'costlens.openSettings should be registered');

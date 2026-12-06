@@ -26,8 +26,15 @@
 - [x] `CostLens: Profile Runtime Cost` and `CostLens: Generate Post-Execution Report` commands + updated Dashboard, Findings, Diagnostics, CodeLens, Hover, Decorations, and CodeActions.
 - [x] Unit tests for runtime profiling, Scalene JSON parsing, correlation, Report B generation, and VS Code UI providers.
 
+## Phase 4 — Optimization Engine (Completed)
+- [x] Extended Unified IR (`src/core/findings.ts`) with `OptimizationSuggestion`, `OptimizationEditPreview`, `EvidenceSource` (`profiler-confirmed` vs `static-estimate`), behavior-preservation notes, and edge-case warnings.
+- [x] Deterministic Python optimization engine (`src/core/optimizationEngine.ts`) covering `set` lookups in loops, loop-invariant hoisting (`re.compile`, `sorted()`, invariant aggregates), `''.join(...)` string accumulation, generator expressions in aggregates, `collections.deque` front-of-list queues, `@functools.lru_cache` memoization, Timsort replacement, `deepcopy` avoidance, divide-and-conquer index bounds, cyclomatic complexity refactoring, and profiler-confirmed runtime hotspots — strictly prioritizing `profiler-confirmed` ahead of `static-estimate` without fabricating benchmark speedups.
+- [x] Non-mutating candidate code generation & side-by-side diff review (`src/commands/optimizeCode.ts` via `costlens-candidate:` virtual documents and `vscode.diff`) with explicit **Accept & Apply** / **Reject** confirmation before modifying any user file.
+- [x] Editor & UI integration: `CostLens: Optimize This Function` (`costlens.optimizeFunction`) wired into CodeActions (`QuickFix` + `RefactorRewrite`), CodeLens, Dashboard (`Prioritized Optimizations`), Findings sidebar, and Hover tooltips.
+- [x] **Optimization Recommendations** section added to Pre-Execution (Report A) and Post-Execution (Report B) reports in `src/reporting/reportBuilder.ts` and `src/reporting/htmlExporter.ts`, tagging `Profiler-Confirmed` vs `Static Estimate`.
+- [x] Comprehensive unit tests in `test/unit/optimizationEngine.test.ts` and `test/unit/treeViewProvider.test.ts`.
+
 ## Upcoming Phases
-- [ ] **Phase 4:** Optimization Engine (Deterministic rules + Diff review + Correctness validation)
 - [ ] **Phase 5:** Benchmarking Engine + Report C
 - [ ] **Phase 6:** C++ Integration (Clang AST + clang-tidy + Callgrind + Google Benchmark)
 - [ ] **Phase 7:** Finalization, HTML/PDF Export, and Demo Project

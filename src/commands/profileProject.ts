@@ -2,6 +2,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { correlateFindings } from '../core/correlation';
 import { ScannedFileInfo } from '../core/findings';
+import { generateOptimizationSuggestions } from '../core/optimizationEngine';
 import { ProfilerMode, runPythonRuntimeProfiler } from '../integrations/python/pythonRuntimeProfiler';
 import { detectPythonToolchain } from '../integrations/toolManager';
 import { resolveSafePath } from '../security/pathValidator';
@@ -220,8 +221,17 @@ export async function runProfileProjectCommand(
             bottleneckCpuThresholdPercent: cpuThreshold,
             staticFunctions: snapshot.analysisSummary?.functions,
           });
+          const optimizedFindings = generateOptimizationSuggestions(correlated.findings, {
+            rootPath: scanSummary.rootPath,
+          });
 
-          return { toolchain, correlated };
+          return {
+            toolchain,
+            correlated: {
+              ...correlated,
+              findings: optimizedFindings,
+            },
+          };
         } finally {
           cancelDisp.dispose();
         }

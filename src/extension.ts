@@ -4,6 +4,11 @@ import {
   runGeneratePostExecutionReportCommand,
   runGeneratePreExecutionReportCommand,
 } from './commands/generateReport';
+import {
+  CANDIDATE_URI_SCHEME,
+  CostLensCandidateContentProvider,
+  runOptimizeFunctionCommand,
+} from './commands/optimizeCode';
 import { runProfileProjectCommand } from './commands/profileProject';
 import { runScanProjectCommand } from './commands/scanProject';
 import { SourceRange } from './core/findings';
@@ -43,8 +48,14 @@ export function activate(context: vscode.ExtensionContext): void {
   const diagnosticsProvider = new CostLensDiagnosticsProvider(store);
   const codeLensProvider = new CostLensCodeLensProvider(store);
   const hoverProvider = new CostLensHoverProvider(store);
-  const codeActionProvider = new CostLensCodeActionProvider();
+  const codeActionProvider = new CostLensCodeActionProvider(store);
   const decorationProvider = new CostLensDecorationProvider(store);
+  const candidateProvider = new CostLensCandidateContentProvider();
+
+  const candidateProviderRegistration = vscode.workspace.registerTextDocumentContentProvider(
+    CANDIDATE_URI_SCHEME,
+    candidateProvider
+  );
 
   const dashboardView = vscode.window.createTreeView('costlens.dashboard', {
     treeDataProvider: dashboardProvider,
@@ -101,6 +112,11 @@ export function activate(context: vscode.ExtensionContext): void {
     runGeneratePostExecutionReportCommand(store, logger, context.extensionPath)
   );
 
+  const optimizeCmd = vscode.commands.registerCommand(
+    'costlens.optimizeFunction',
+    (arg?: unknown) => runOptimizeFunctionCommand(store, logger, candidateProvider, arg)
+  );
+
   const refreshCmd = vscode.commands.registerCommand('costlens.refreshDashboard', () => {
     dashboardProvider.refresh();
     findingsProvider.refresh();
@@ -145,6 +161,8 @@ export function activate(context: vscode.ExtensionContext): void {
     findingsView,
     diagnosticsProvider,
     decorationProvider,
+    candidateProvider,
+    candidateProviderRegistration,
     codeLensRegistration,
     hoverRegistration,
     codeActionRegistration,
@@ -155,6 +173,7 @@ export function activate(context: vscode.ExtensionContext): void {
     preReportCmd,
     profileCmd,
     postReportCmd,
+    optimizeCmd,
     refreshCmd,
     clearCmd,
     openSettingsCmd,
