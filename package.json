@@ -80,6 +80,16 @@
         "icon": "$(wand)"
       },
       {
+        "command": "costlens.benchmarkOptimization",
+        "title": "CostLens: Verify & Benchmark Optimization",
+        "icon": "$(pulse)"
+      },
+      {
+        "command": "costlens.generateComparisonReport",
+        "title": "CostLens: Generate Optimization Comparison Report (Report C)",
+        "icon": "$(diff)"
+      },
+      {
         "command": "costlens.refreshDashboard",
         "title": "CostLens: Refresh Dashboard",
         "icon": "$(refresh)"
@@ -127,14 +137,24 @@
           "group": "navigation@5"
         },
         {
-          "command": "costlens.refreshDashboard",
+          "command": "costlens.benchmarkOptimization",
           "when": "view == costlens.dashboard",
           "group": "navigation@6"
         },
         {
-          "command": "costlens.openSettings",
+          "command": "costlens.generateComparisonReport",
           "when": "view == costlens.dashboard",
           "group": "navigation@7"
+        },
+        {
+          "command": "costlens.refreshDashboard",
+          "when": "view == costlens.dashboard",
+          "group": "navigation@8"
+        },
+        {
+          "command": "costlens.openSettings",
+          "when": "view == costlens.dashboard",
+          "group": "navigation@9"
         },
         {
           "command": "costlens.clearResults",
@@ -146,7 +166,12 @@
         {
           "command": "costlens.optimizeFunction",
           "when": "view == costlens.findings && viewItem == costlens.optimizableFinding",
-          "group": "inline"
+          "group": "inline@1"
+        },
+        {
+          "command": "costlens.benchmarkOptimization",
+          "when": "view == costlens.findings && viewItem == costlens.optimizableFinding",
+          "group": "inline@2"
         }
       ]
     },
@@ -234,6 +259,52 @@
           "minimum": 1,
           "maximum": 100,
           "description": "Minimum percentage of measured runtime or CPU share required to mark a profiled function as a confirmed bottleneck."
+        },
+        "costlens.benchmarkRuns": {
+          "type": "number",
+          "default": 7,
+          "minimum": 1,
+          "maximum": 50,
+          "description": "Number of measured iterations per variant (original and candidate) in controlled Phase 5 benchmarks."
+        },
+        "costlens.benchmarkWarmupRuns": {
+          "type": "number",
+          "default": 2,
+          "minimum": 0,
+          "maximum": 10,
+          "description": "Number of warmup iterations executed before measured benchmark timing begins."
+        },
+        "costlens.benchmarkTestCommand": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "pytest",
+            "unittest",
+            "none"
+          ],
+          "default": "auto",
+          "description": "Test framework used to verify candidate optimization correctness before trusting benchmark speedups."
+        },
+        "costlens.cppCompilerPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to the C++ compiler (clang++ or g++) used for AST inspection, profiling, and benchmarking."
+        },
+        "costlens.clangTidyPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to clang-tidy for C++ performance diagnostics."
+        },
+        "costlens.cppCompileFlags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "-O2",
+            "-std=c++17"
+          ],
+          "description": "Compiler flags passed when compiling C++ targets for isolated profiling and benchmarking."
         }
       }
     }

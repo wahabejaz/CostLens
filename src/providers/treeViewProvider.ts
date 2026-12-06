@@ -121,6 +121,13 @@ export class DashboardTreeProvider implements vscode.TreeDataProvider<DashboardI
           ? `Profiler: ${snapshot.profilingSummary.environment.profilerTool} | Entry: ${snapshot.profilingSummary.entryRelativePath}`
           : snapshot.lastError,
       }),
+      new DashboardItem('Benchmark Status', 'metric', vscode.TreeItemCollapsibleState.None, {
+        description: formatBenchmarkStatus(snapshot),
+        iconId: snapshot.benchmarkStatus === 'error' ? 'error' : 'pulse',
+        tooltip: snapshot.benchmarkSummary
+          ? `${snapshot.benchmarkSummary.passedCount}/${snapshot.benchmarkSummary.totalEvaluated} passed correctness | ${snapshot.benchmarkSummary.improvedCount} measured faster`
+          : 'Run "Verify & Benchmark Optimization" to measure before/after impact.',
+      }),
     ];
 
     if (snapshot.profilingSummary) {
@@ -145,6 +152,27 @@ export class DashboardTreeProvider implements vscode.TreeDataProvider<DashboardI
       }
     }
 
+    if (snapshot.benchmarkSummary) {
+      const bs = snapshot.benchmarkSummary;
+      const bestSpeedup = bs.entries
+        .filter((e) => e.correctnessStatus === 'passed' && e.benchmark)
+        .reduce((max, e) => Math.max(max, e.benchmark!.speedupFactor), 0);
+      items.push(
+        new DashboardItem('Verified Optimizations', 'metric', vscode.TreeItemCollapsibleState.None, {
+          description: `${bs.passedCount}/${bs.totalEvaluated} passed (${bs.improvedCount} faster${bs.failedCount > 0 ? `, ${bs.failedCount} failed` : ''})`,
+          iconId: bs.failedCount > 0 ? 'warning' : 'verified',
+        })
+      );
+      if (bestSpeedup > 0) {
+        items.push(
+          new DashboardItem('Best Verified Speedup', 'metric', vscode.TreeItemCollapsibleState.None, {
+            description: `${bestSpeedup.toFixed(2)}x`,
+            iconId: 'rocket',
+          })
+        );
+      }
+    }
+
     if (snapshot.pythonToolchain) {
       const tc = snapshot.pythonToolchain;
       const scaleneLabel = tc.scalene.available
@@ -162,6 +190,27 @@ export class DashboardTreeProvider implements vscode.TreeDataProvider<DashboardI
             .filter(Boolean)
             .join('\n'),
           iconId: tc.radon.available ? 'check' : 'info',
+        })
+      );
+    }
+
+    if (snapshot.cppToolchain) {
+      const ctc = snapshot.cppToolchain;
+      const compilerLabel = ctc.compiler ? `${ctc.compiler.kind} ${ctc.compiler.version}` : 'none';
+      const astLabel = ctc.clangAst.available ? `Clang AST ${ctc.clangAst.version}` : 'structural fallback';
+      const tidyLabel = ctc.clangTidy.available ? `clang-tidy ${ctc.clangTidy.version}` : 'fallback';
+      const cgLabel = ctc.callgrind.available ? `Callgrind ${ctc.callgrind.version}` : 'fallback';
+      items.push(
+        new DashboardItem('C++ Toolchain', 'metric', vscode.TreeItemCollapsibleState.None, {
+          description: `Compiler: ${compilerLabel} | AST: ${astLabel} | Tidy: ${tidyLabel} | Callgrind: ${cgLabel}`,
+          tooltip: [
+            ctc.clangAst.installHint ? `Clang AST: ${ctc.clangAst.installHint}` : ctc.clangAst.reason,
+            ctc.clangTidy.installHint ? `clang-tidy: ${ctc.clangTidy.installHint}` : ctc.clangTidy.reason,
+            ctc.callgrind.installHint ? `Callgrind: ${ctc.callgrind.installHint}` : ctc.callgrind.reason,
+          ]
+            .filter(Boolean)
+            .join('\n'),
+          iconId: ctc.compiler ? 'check' : 'info',
         })
       );
     }
@@ -198,19 +247,38 @@ export class DashboardTreeProvider implements vscode.TreeDataProvider<DashboardI
               opt.evidenceSource === 'profiler-confirmed'
                 ? 'Profiler-Confirmed'
                 : 'Static Estimate';
+            const benchTag =
+              opt.correctnessStatus !== 'unverified'
+                ? opt.benchmark
+                  ? ` | ${opt.correctnessStatus.toUpperCase()} ${opt.benchmark.speedupFactor.toFixed(2)}x`
+                  : ` | ${opt.correctnessStatus.toUpperCase()}`
+                : '';
             const caveats = opt.edgeCaseWarnings.join(' ');
             return new DashboardItem(opt.title, 'detail', vscode.TreeItemCollapsibleState.None, {
-              description: `[${tag} | P${opt.priorityScore}] ${f.relativePath}:${f.range.start.line}`,
+              description: `[${tag} | P${opt.priorityScore}${benchTag}] ${f.relativePath}:${f.range.start.line}`,
               tooltip: [
                 `${tag} (Priority ${opt.priorityScore}/100, Category: ${opt.category})`,
                 `Rationale: ${opt.rationale}`,
                 opt.expectedComplexityDelta ? `Expected Delta: ${opt.expectedComplexityDelta}` : '',
+                opt.correctnessStatus !== 'unverified'
+                  ? `Correctness: ${opt.correctnessStatus.toUpperCase()}${opt.correctnessDetails ? ` — ${opt.correctnessDetails}` : ''}`
+                  : '',
+                opt.benchmark
+                  ? `Benchmark: ${opt.benchmark.originalMedianMs.toFixed(2)} ms -> ${opt.benchmark.optimizedMedianMs.toFixed(2)} ms (${opt.benchmark.speedupFactor.toFixed(2)}x)`
+                  : '',
                 caveats ? `Caveats: ${caveats}` : '',
                 'Click to open side-by-side optimization diff review.',
               ]
                 .filter(Boolean)
                 .join('\n'),
-              iconId: opt.evidenceSource === 'profiler-confirmed' ? 'flame' : 'sparkle',
+              iconId:
+                opt.correctnessStatus === 'passed'
+                  ? 'verified'
+                  : opt.correctnessStatus === 'failed'
+                    ? 'error'
+                    : opt.evidenceSource === 'profiler-confirmed'
+                      ? 'flame'
+                      : 'sparkle',
               command: {
                 command: 'costlens.optimizeFunction',
                 title: 'Optimize This Function',
@@ -266,6 +334,20 @@ export class DashboardTreeProvider implements vscode.TreeDataProvider<DashboardI
             command: {
               command: 'costlens.optimizeFunction',
               title: 'Optimize This Function',
+            },
+          }),
+          new DashboardItem('Verify & Benchmark Optimization', 'action', vscode.TreeItemCollapsibleState.None, {
+            iconId: 'pulse',
+            command: {
+              command: 'costlens.benchmarkOptimization',
+              title: 'Verify & Benchmark Optimization',
+            },
+          }),
+          new DashboardItem('Generate Optimization Comparison Report (Report C)', 'action', vscode.TreeItemCollapsibleState.None, {
+            iconId: 'diff',
+            command: {
+              command: 'costlens.generateComparisonReport',
+              title: 'Generate Optimization Comparison Report (Report C)',
             },
           }),
           new DashboardItem('Configure Ignore Patterns', 'action', vscode.TreeItemCollapsibleState.None, {
@@ -389,6 +471,21 @@ function formatProfilingStatus(snapshot: WorkspaceSnapshot): string {
     case 'completed':
       return snapshot.profilingSummary
         ? `Completed (${snapshot.profilingSummary.totalRunTimeMs.toFixed(1)} ms)`
+        : 'Completed';
+    case 'error':
+      return 'Error';
+  }
+}
+
+function formatBenchmarkStatus(snapshot: WorkspaceSnapshot): string {
+  switch (snapshot.benchmarkStatus) {
+    case 'not_run':
+      return 'Not run';
+    case 'running':
+      return 'Benchmarking...';
+    case 'completed':
+      return snapshot.benchmarkSummary
+        ? `Completed (${snapshot.benchmarkSummary.passedCount}/${snapshot.benchmarkSummary.totalEvaluated} passed)`
         : 'Completed';
     case 'error':
       return 'Error';
@@ -523,8 +620,14 @@ export class FindingsTreeProvider implements vscode.TreeDataProvider<FindingsTre
       : '';
     const corrNote = finding.correlation ? `\nCorrelation: ${finding.correlation.status} — ${finding.correlation.explanation}` : '';
     const opt = finding.optimization;
+    const benchBadge =
+      opt && opt.correctnessStatus !== 'unverified'
+        ? opt.benchmark
+          ? ` | ${opt.correctnessStatus.toUpperCase()} ${opt.benchmark.speedupFactor.toFixed(2)}x`
+          : ` | ${opt.correctnessStatus.toUpperCase()}`
+        : '';
     const optTag = opt
-      ? ` [${opt.evidenceSource === 'profiler-confirmed' ? 'Profiler-Confirmed' : 'Static Estimate'} | P${opt.priorityScore}]`
+      ? ` [${opt.evidenceSource === 'profiler-confirmed' ? 'Profiler-Confirmed' : 'Static Estimate'} | P${opt.priorityScore}${benchBadge}]`
       : '';
     const optNote = opt
       ? [
@@ -532,6 +635,12 @@ export class FindingsTreeProvider implements vscode.TreeDataProvider<FindingsTre
           `Rationale: ${opt.rationale}`,
           opt.behaviorPreservationNotes[0] ? `Behavior: ${opt.behaviorPreservationNotes[0]}` : '',
           opt.edgeCaseWarnings[0] ? `Caveat: ${opt.edgeCaseWarnings[0]}` : '',
+          opt.correctnessStatus !== 'unverified'
+            ? `Correctness: ${opt.correctnessStatus.toUpperCase()}${opt.correctnessDetails ? ` — ${opt.correctnessDetails}` : ''}`
+            : '',
+          opt.benchmark
+            ? `Benchmark: ${opt.benchmark.originalMedianMs.toFixed(2)} ms -> ${opt.benchmark.optimizedMedianMs.toFixed(2)} ms (${opt.benchmark.speedupFactor.toFixed(2)}x)`
+            : '',
         ]
           .filter(Boolean)
           .join('\n')

@@ -1,6 +1,8 @@
 import * as vscode from 'vscode';
 import { runAnalyzeProjectCommand } from './commands/analyzeProject';
+import { runBenchmarkOptimizationCommand } from './commands/benchmarkOptimization';
 import {
+  runGenerateComparisonReportCommand,
   runGeneratePostExecutionReportCommand,
   runGeneratePreExecutionReportCommand,
 } from './commands/generateReport';
@@ -114,7 +116,19 @@ export function activate(context: vscode.ExtensionContext): void {
 
   const optimizeCmd = vscode.commands.registerCommand(
     'costlens.optimizeFunction',
-    (arg?: unknown) => runOptimizeFunctionCommand(store, logger, candidateProvider, arg)
+    (arg?: unknown) =>
+      runOptimizeFunctionCommand(store, logger, candidateProvider, arg, context.extensionPath)
+  );
+
+  const benchmarkCmd = vscode.commands.registerCommand(
+    'costlens.benchmarkOptimization',
+    (arg?: unknown) =>
+      runBenchmarkOptimizationCommand(store, logger, context.extensionPath, arg)
+  );
+
+  const comparisonReportCmd = vscode.commands.registerCommand(
+    'costlens.generateComparisonReport',
+    () => runGenerateComparisonReportCommand(store, logger, context.extensionPath)
   );
 
   const refreshCmd = vscode.commands.registerCommand('costlens.refreshDashboard', () => {
@@ -174,6 +188,8 @@ export function activate(context: vscode.ExtensionContext): void {
     profileCmd,
     postReportCmd,
     optimizeCmd,
+    benchmarkCmd,
+    comparisonReportCmd,
     refreshCmd,
     clearCmd,
     openSettingsCmd,

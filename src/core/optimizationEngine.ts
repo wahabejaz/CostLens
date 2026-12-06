@@ -1031,7 +1031,427 @@ const OPTIMIZATION_RULES: readonly OptimizationRule[] = [
       });
     },
   },
+  // --- C++ Optimization Rules (Phase 6) ---
+  {
+    ruleId: 'cpp-opt-const-ref-param',
+    languages: ['cpp'],
+    matches: (f) =>
+      f.category === 'memory-allocation' &&
+      (f.title.includes('Pass-by-value') || f.title.includes('unnecessary-value-param')),
+    build: (ctx) => {
+      const preview = buildCppConstRefParamPreview(ctx);
+      return makeSuggestion(ctx, {
+        ruleId: 'cpp-opt-const-ref-param',
+        title: 'Pass read-only container/string parameter by const reference (`const T&`)',
+        category: 'memory',
+        rationale:
+          'Passing `std::vector`, `std::string`, or associative containers by value deep-copies heap buffers on every function invocation.',
+        expectedComplexityDelta: 'Call copy overhead: O(n) -> O(1)',
+        assumptions: [
+          'The function does not mutate the parameter or move from it.',
+        ],
+        behaviorPreservationNotes: [
+          'Preserves identical observable behavior for read-only parameters while eliminating copy allocations.',
+        ],
+        edgeCaseWarnings: [
+          'Do not apply if the function mutates its local copy or relies on move-semantics (`std::move`).',
+        ],
+        editPreview: preview,
+      });
+    },
+  },
+  {
+    ruleId: 'cpp-opt-range-for-const-ref',
+    languages: ['cpp'],
+    matches: (f) =>
+      f.category === 'memory-allocation' &&
+      (f.title.includes('Range-based for loop copies') || f.title.includes('for-range-copy')),
+    build: (ctx) =>
+      makeSuggestion(ctx, {
+        ruleId: 'cpp-opt-range-for-const-ref',
+        title: 'Bind range-for element by `const auto&` instead of by value',
+        category: 'memory',
+        rationale:
+          'Binding non-primitive elements by value in a range-based `for` loop copies every element on every iteration.',
+        expectedComplexityDelta: 'Per-iteration copy overhead: O(elem_size) -> O(1)',
+        assumptions: ['Loop body only reads the loop variable and does not mutate a local copy.'],
+        behaviorPreservationNotes: [
+          'Eliminates per-element copy construction while preserving read semantics.',
+        ],
+        edgeCaseWarnings: [
+          'If the loop body mutates the copy expecting the original container to remain unchanged, retain value binding.',
+          'Avoid iterating and mutating the underlying container simultaneously (iterator invalidation).',
+        ],
+        editPreview: buildCppRangeForConstRefPreview(ctx),
+      }),
+  },
+  {
+    ruleId: 'cpp-opt-endl-to-newline',
+    languages: ['cpp'],
+    matches: (f) =>
+      f.category === 'io-or-blocking' &&
+      (f.title.includes('std::endl') || f.title.includes('avoid-endl')),
+    build: (ctx) =>
+      makeSuggestion(ctx, {
+        ruleId: 'cpp-opt-endl-to-newline',
+        title: "Replace `std::endl` inside loop with `'\\n'` to avoid forced flushes",
+        category: 'structure',
+        rationale:
+          '`std::endl` inserts a newline and explicitly flushes the stream buffer on every iteration; `\'\\n\'` lets standard buffering batch writes.',
+        expectedComplexityDelta: 'Syscall/flush overhead: O(n) flushes -> O(1) buffered flushes',
+        assumptions: ['Immediate per-line flush is not required for crash diagnostics or interactive IPC.'],
+        behaviorPreservationNotes: ['Produces identical text output with buffered stream flushing.'],
+        edgeCaseWarnings: [
+          'Keep `std::flush` / `std::endl` if an external reader polls stdout line-by-line interactively.',
+        ],
+        editPreview: buildCppEndlToNewlinePreview(ctx),
+      }),
+  },
+  {
+    ruleId: 'cpp-opt-vector-reserve',
+    languages: ['cpp'],
+    matches: (f) =>
+      f.category === 'memory-allocation' &&
+      (f.title.includes('.reserve()') || f.title.includes('inefficient-vector-operation')) &&
+      f.title.includes('Vector'),
+    build: (ctx) =>
+      makeSuggestion(ctx, {
+        ruleId: 'cpp-opt-vector-reserve',
+        title: 'Pre-allocate `std::vector` capacity with `.reserve()` before loop',
+        category: 'memory',
+        rationale:
+          'Calling `.reserve(n)` once before repeated `push_back`/`emplace_back` eliminates geometric buffer reallocations and element moves/copies.',
+        expectedComplexityDelta: 'Reallocations: O(log n) buffer growths -> 1 allocation',
+        assumptions: ['An upper bound or exact element count is known before the loop begins.'],
+        behaviorPreservationNotes: [
+          'Preserves final vector size and elements; `.reserve()` only changes capacity.',
+        ],
+        edgeCaseWarnings: [
+          'Avoid over-reserving if a filter condition inside the loop skips most elements.',
+        ],
+        editPreview: buildCppVectorReservePreview(ctx),
+      }),
+  },
+  {
+    ruleId: 'cpp-opt-unordered-lookup',
+    languages: ['cpp'],
+    matches: (f) => f.category === 'inefficient-lookup',
+    build: (ctx) =>
+      makeSuggestion(ctx, {
+        ruleId: 'cpp-opt-unordered-lookup',
+        title: 'Pre-index lookup container into `std::unordered_set` before loop',
+        category: 'data-structure',
+        rationale:
+          'Replacing `std::find` or linear container scans inside a loop with `std::unordered_set` reduces lookup cost from O(n) to O(1) average.',
+        expectedComplexityDelta: 'Lookup: O(n) -> O(1) average; Total: O(m * n) -> O(m + n)',
+        assumptions: ['Element type supports `std::hash` and `operator==`.'],
+        behaviorPreservationNotes: ['Preserves membership semantics while avoiding repeated linear scans.'],
+        edgeCaseWarnings: [
+          'Requires `#include <unordered_set>` and O(n) auxiliary hash-table memory.',
+        ],
+        editPreview: buildGenericBlockPreview(
+          ctx,
+          'Build `std::unordered_set<T> lookup(target.begin(), target.end());` before the loop and query `lookup.count(item)`'
+        ),
+      }),
+  },
+  {
+    ruleId: 'cpp-opt-std-sort',
+    languages: ['cpp'],
+    matches: (f) =>
+      f.category === 'inefficient-algorithm' && f.title.includes('Quadratic swap-based sorting'),
+    build: (ctx) =>
+      makeSuggestion(ctx, {
+        ruleId: 'cpp-opt-std-sort',
+        title: 'Replace manual quadratic swap sort with `std::sort`',
+        category: 'algorithmic',
+        rationale:
+          '`std::sort` runs in O(n log n) worst-case time (Introsort) with tight cache locality compared to O(n^2) manual swap loops.',
+        expectedComplexityDelta: 'Time: O(n^2) -> O(n log n)',
+        assumptions: ['Elements support `<` ordering and random-access iterators.'],
+        behaviorPreservationNotes: [
+          'Use `std::stable_sort` instead of `std::sort` if equal-element relative order must be preserved.',
+        ],
+        edgeCaseWarnings: [
+          'Requires `#include <algorithm>`; verify ascending vs descending comparator.',
+        ],
+        editPreview: buildGenericBlockPreview(
+          ctx,
+          'Replace nested swap loops with `std::sort(arr.begin(), arr.end());` (include `<algorithm>`)',
+          {
+            original: 'for (size_t i = 0; i < n; ++i) { ... std::swap(arr[j], arr[j + 1]); }',
+            suggested: 'std::sort(arr.begin(), arr.end());',
+          }
+        ),
+      }),
+  },
+  {
+    ruleId: 'cpp-opt-string-reserve',
+    languages: ['cpp'],
+    matches: (f) =>
+      f.category === 'memory-allocation' &&
+      (f.title.includes('Repeated string') || f.title.includes('inefficient-string-concatenation')),
+    build: (ctx) =>
+      makeSuggestion(ctx, {
+        ruleId: 'cpp-opt-string-reserve',
+        title: 'Pre-allocate `std::string` with `.reserve()` before loop accumulation',
+        category: 'memory',
+        rationale:
+          'Pre-reserving output buffer capacity prevents repeated heap reallocations during loop string concatenation.',
+        expectedComplexityDelta: 'Reallocations: O(log n) growths -> 1 allocation',
+        assumptions: ['Total output size or an upper-bound estimate is available before the loop.'],
+        behaviorPreservationNotes: ['Preserves exact concatenated string contents.'],
+        edgeCaseWarnings: ['Avoid calling `s = s + part` inside a loop; prefer `s += part` or `s.append(...)`.'],
+        editPreview: buildGenericBlockPreview(
+          ctx,
+          'Call `result.reserve(estimated_bytes);` before the loop and use `+=` / `.append()`'
+        ),
+      }),
+  },
+  {
+    ruleId: 'cpp-opt-nested-loop',
+    languages: ['cpp'],
+    matches: (f) => f.category === 'nested-loop',
+    build: (ctx) =>
+      makeSuggestion(ctx, {
+        ruleId: 'cpp-opt-nested-loop',
+        title: 'Reduce nested loop cost via hash indexing, sorting + two pointers, or cache blocking',
+        category: 'algorithmic',
+        rationale:
+          'Nested loops multiply inner work by outer iteration count and often miss cache lines on large buffers.',
+        expectedComplexityDelta: 'Typical reduction: O(n^2) -> O(n) or O(n log n)',
+        assumptions: ['Inner loop searches, aggregates, or pairs independent elements.'],
+        behaviorPreservationNotes: ['Preserve iteration order when order-dependent outputs exist.'],
+        edgeCaseWarnings: [
+          'For dense matrix/grid kernels, consider row-major traversal or tiling rather than changing semantics.',
+        ],
+        editPreview: buildGenericBlockPreview(
+          ctx,
+          'Consider pre-indexing into `std::unordered_map` or sorting + two pointers to avoid inner scan'
+        ),
+      }),
+  },
+  {
+    ruleId: 'cpp-opt-unmemoized-recursion',
+    languages: ['cpp'],
+    matches: (f) =>
+      f.category === 'recursion' && f.title.includes('Unmemoized branching recursion'),
+    build: (ctx) =>
+      makeSuggestion(ctx, {
+        ruleId: 'cpp-opt-unmemoized-recursion',
+        title: 'Convert overlapping branching recursion to iterative DP or memoized table',
+        category: 'algorithmic',
+        rationale:
+          'Branching recursion recomputes identical subproblems exponentially; bottom-up iteration or a memo table cuts time to linear/polynomial.',
+        expectedComplexityDelta: 'Time: O(2^n) -> O(n)',
+        assumptions: ['Recurrence depends purely on integer/hashable state parameters.'],
+        behaviorPreservationNotes: ['Produces identical return values for pure recurrences without stack overflow risk.'],
+        edgeCaseWarnings: ['Watch for integer overflow on large `n` when switching from slow recursion to fast DP.'],
+        editPreview: buildGenericBlockPreview(
+          ctx,
+          'Replace branching recursion with an iterative loop or `std::vector` memoization table'
+        ),
+      }),
+  },
+  {
+    ruleId: 'cpp-opt-high-cc',
+    languages: ['cpp'],
+    matches: (f) => f.category === 'high-complexity',
+    build: (ctx) =>
+      makeSuggestion(ctx, {
+        ruleId: 'cpp-opt-high-cc',
+        title: 'Decompose high-branching C++ function for readability and compiler inlining',
+        category: 'structure',
+        rationale:
+          'High cyclomatic complexity increases branch misprediction risk and inhibits compiler optimization.',
+        expectedComplexityDelta: 'Control-flow maintainability improvement (not direct Big-O change)',
+        assumptions: ['Cold error paths or independent sub-cases can be separated.'],
+        behaviorPreservationNotes: ['Extracting pure helper functions preserves semantics when interfaces match.'],
+        edgeCaseWarnings: ['Avoid over-fragmenting tight inner loops across translation units without `inline`.'],
+        editPreview: buildGenericBlockPreview(
+          ctx,
+          'Extract independent conditional branches into focused helper functions'
+        ),
+      }),
+  },
+  {
+    ruleId: 'cpp-opt-runtime-hotspot',
+    languages: ['cpp'],
+    matches: (f) =>
+      f.runtimeMetrics?.confirmedBottleneck === true ||
+      f.correlation?.status === 'runtime-only',
+    build: (ctx) =>
+      makeSuggestion(ctx, {
+        ruleId: 'cpp-opt-runtime-hotspot',
+        title: 'Optimize Callgrind/profiler-confirmed C++ hotspot',
+        category: ctx.finding.category === 'memory-allocation' ? 'memory' : 'algorithmic',
+        rationale:
+          'Runtime measurement confirmed significant instruction/time share in this function.',
+        expectedComplexityDelta: 'Targeted hotspot reduction (verify with `-O2` benchmark)',
+        assumptions: ['Compiler optimizations (`-O2`/`-O3`) are enabled during measurement.'],
+        behaviorPreservationNotes: ['Preserve observable behavior and verify via tests + Report C.'],
+        edgeCaseWarnings: ['Ensure debug builds (`-O0`) are not used when evaluating production C++ bottlenecks.'],
+        editPreview: buildGenericBlockPreview(
+          ctx,
+          'Inspect hot callers, copies, and allocations; verify improvements with `-O2` benchmarking'
+        ),
+      }),
+  },
 ];
+
+function buildCppConstRefParamPreview(ctx: RuleContext): OptimizationEditPreview | undefined {
+  const { finding, sourceText } = ctx;
+  if (!sourceText) {
+    return makeEditPreview(
+      ctx,
+      finding.range,
+      'void fn(std::vector<int> items)',
+      'void fn(const std::vector<int>& items)',
+      false
+    );
+  }
+  const lineSlice = getLineSlice(sourceText, finding.range.start.line, finding.range.start.line);
+  if (!lineSlice) {
+    return undefined;
+  }
+  const paramRx =
+    /\b(?:const\s+)?((?:std::)?(?:vector|string|map|unordered_map|set|unordered_set|deque|list)(?:\s*<[^<>]+>)?)\s+([A-Za-z_][A-Za-z0-9_]*)\b/;
+  const m = paramRx.exec(lineSlice.snippet);
+  if (!m) {
+    return makeEditPreview(
+      ctx,
+      lineSlice.range,
+      lineSlice.snippet,
+      `${lineSlice.indent}// Pass container/string parameter by const reference (&)\n${lineSlice.snippet}`,
+      false
+    );
+  }
+  const typeExpr = m[1].trim();
+  const varName = m[2];
+  const updated =
+    lineSlice.snippet.slice(0, m.index) +
+    `const ${typeExpr}& ${varName}` +
+    lineSlice.snippet.slice(m.index + m[0].length);
+  return makeEditPreview(ctx, lineSlice.range, lineSlice.snippet, updated, true);
+}
+
+function buildCppRangeForConstRefPreview(ctx: RuleContext): OptimizationEditPreview | undefined {
+  const { finding, sourceText } = ctx;
+  if (!sourceText) {
+    return makeEditPreview(
+      ctx,
+      finding.range,
+      'for (auto item : items)',
+      'for (const auto& item : items)',
+      false
+    );
+  }
+  const lineSlice = getLineSlice(sourceText, finding.range.start.line, finding.range.start.line);
+  if (!lineSlice) {
+    return undefined;
+  }
+  const rx = /\bfor\s*\(\s*(?:const\s+)?([A-Za-z_][A-Za-z0-9_:<>]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*:/;
+  const m = rx.exec(lineSlice.snippet);
+  if (!m || lineSlice.snippet.includes('&')) {
+    return makeEditPreview(
+      ctx,
+      lineSlice.range,
+      lineSlice.snippet,
+      `${lineSlice.indent}// Bind range-for variable by const reference (const auto&)\n${lineSlice.snippet}`,
+      false
+    );
+  }
+  const updated =
+    lineSlice.snippet.slice(0, m.index) +
+    `for (const ${m[1]}& ${m[2]} :` +
+    lineSlice.snippet.slice(m.index + m[0].length);
+  return makeEditPreview(ctx, lineSlice.range, lineSlice.snippet, updated, true);
+}
+
+function buildCppEndlToNewlinePreview(ctx: RuleContext): OptimizationEditPreview | undefined {
+  const { finding, sourceText } = ctx;
+  if (!sourceText) {
+    return makeEditPreview(
+      ctx,
+      finding.range,
+      'std::cout << val << std::endl;',
+      "std::cout << val << '\\n';",
+      false
+    );
+  }
+  const lineSlice = getLineSlice(sourceText, finding.range.start.line, finding.range.start.line);
+  if (!lineSlice) {
+    return undefined;
+  }
+  const updated = lineSlice.snippet.replace(/\bstd::endl\b/g, "'\\n'");
+  return makeEditPreview(
+    ctx,
+    lineSlice.range,
+    lineSlice.snippet,
+    updated,
+    updated !== lineSlice.snippet
+  );
+}
+
+function buildCppVectorReservePreview(ctx: RuleContext): OptimizationEditPreview | undefined {
+  const { finding, sourceText } = ctx;
+  if (!sourceText) {
+    return makeEditPreview(
+      ctx,
+      finding.range,
+      'for (int i = 0; i < n; ++i) { out.push_back(i); }',
+      'out.reserve(n);\nfor (int i = 0; i < n; ++i) { out.push_back(i); }',
+      false
+    );
+  }
+  const { lines, eol } = getLinesAndEol(sourceText);
+  const pushLine = lines[finding.range.start.line - 1] ?? '';
+  const pushMatch = /\b([A-Za-z_][A-Za-z0-9_]*)\.(?:push_back|emplace_back)\s*\(/.exec(pushLine);
+  // Find enclosing `for` header above push_back
+  let forLineNum: number | undefined;
+  for (let i = finding.range.start.line - 2; i >= Math.max(0, finding.range.start.line - 25); i--) {
+    if (/^\s*for\s*\(/.test(lines[i] ?? '')) {
+      forLineNum = i + 1;
+      break;
+    }
+  }
+  if (!pushMatch || !forLineNum) {
+    const slice = getLineSlice(sourceText, finding.range.start.line, finding.range.start.line);
+    return slice
+      ? makeEditPreview(
+          ctx,
+          slice.range,
+          slice.snippet,
+          `${slice.indent}// Call .reserve(expected_count) before the loop\n${slice.snippet}`,
+          false
+        )
+      : undefined;
+  }
+  const vecName = pushMatch[1];
+  const forSlice = getLineSlice(sourceText, forLineNum, forLineNum);
+  if (!forSlice) {
+    return undefined;
+  }
+  const boundMatch = /;\s*[A-Za-z_][A-Za-z0-9_]*\s*<\s*([A-Za-z_][A-Za-z0-9_]*(?:\.size\(\))?)\s*;/.exec(
+    forSlice.snippet
+  );
+  if (boundMatch) {
+    return makeEditPreview(
+      ctx,
+      forSlice.range,
+      forSlice.snippet,
+      `${forSlice.indent}${vecName}.reserve(${boundMatch[1]});${eol}${forSlice.snippet}`,
+      true
+    );
+  }
+  return makeEditPreview(
+    ctx,
+    forSlice.range,
+    forSlice.snippet,
+    `${forSlice.indent}// ${vecName}.reserve(expected_count);${eol}${forSlice.snippet}`,
+    false
+  );
+}
 
 function readSourceSafely(
   filePath: string,

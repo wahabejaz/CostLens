@@ -95,6 +95,8 @@ export interface BenchmarkMetrics {
   optimizedPeakMemoryBytes?: number;
   speedupFactor: number;
   memoryDeltaBytes?: number;
+  originalSamplesMs?: number[];
+  optimizedSamplesMs?: number[];
   environment: RuntimeEnvironment;
 }
 
@@ -285,6 +287,39 @@ export interface RuntimeProfilingSummary {
   confirmedBottlenecksCount: number;
   runtimeOnlyCount: number;
   functions: ProfiledFunctionSummary[];
+  environment: RuntimeEnvironment;
+  limitations: string[];
+}
+
+export interface BenchmarkComparisonEntry {
+  findingId: string;
+  filePath: string;
+  relativePath: string;
+  functionName?: string;
+  ruleId: string;
+  optimizationTitle: string;
+  category: OptimizationCategory;
+  evidenceSource: EvidenceSource;
+  correctnessStatus: CorrectnessStatus;
+  correctnessDetails?: string;
+  benchmark?: BenchmarkMetrics;
+  accepted?: boolean;
+  notes?: string;
+}
+
+export interface BenchmarkRunSummary {
+  benchmarkedAt: string;
+  durationMs: number;
+  entryRelativePath?: string;
+  runs: number;
+  warmupRuns: number;
+  totalEvaluated: number;
+  passedCount: number;
+  failedCount: number;
+  inconclusiveCount: number;
+  improvedCount: number;
+  regressedCount: number;
+  entries: BenchmarkComparisonEntry[];
   environment: RuntimeEnvironment;
   limitations: string[];
 }

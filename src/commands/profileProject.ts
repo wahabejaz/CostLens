@@ -3,8 +3,9 @@ import * as vscode from 'vscode';
 import { correlateFindings } from '../core/correlation';
 import { ScannedFileInfo } from '../core/findings';
 import { generateOptimizationSuggestions } from '../core/optimizationEngine';
+import { runCppRuntimeProfiler } from '../integrations/cpp/cppRuntimeProfiler';
 import { ProfilerMode, runPythonRuntimeProfiler } from '../integrations/python/pythonRuntimeProfiler';
-import { detectPythonToolchain } from '../integrations/toolManager';
+import { detectCppToolchain, detectPythonToolchain } from '../integrations/toolManager';
 import { resolveSafePath } from '../security/pathValidator';
 import { Logger } from '../utils/logger';
 import { WorkspaceStateStore } from '../utils/workspaceState';
@@ -61,21 +62,33 @@ export function parseCliArgs(rawInput: string): string[] {
   return args;
 }
 
-async function selectPythonEntrypoint(
+async function selectProfilingEntrypoint(
   rootPath: string,
-  pythonFiles: readonly ScannedFileInfo[],
+  candidateFiles: readonly ScannedFileInfo[],
   configuredEntry: string
-): Promise<string | undefined> {
+): Promise<ScannedFileInfo | undefined> {
   if (configuredEntry.trim().length > 0) {
-    return resolveSafePath(rootPath, configuredEntry.trim());
+    const resolved = await resolveSafePath(rootPath, configuredEntry.trim());
+    const matched = candidateFiles.find((f) => path.resolve(f.filePath) === path.resolve(resolved));
+    if (matched) {
+      return matched;
+    }
+    const ext = path.extname(resolved).toLowerCase();
+    return {
+      filePath: resolved,
+      relativePath: path.relative(rootPath, resolved).replace(/\\/g, '/'),
+      language: ext === '.py' || ext === '.pyw' ? 'python' : 'cpp',
+      sizeBytes: 0,
+      lineCount: 0,
+    };
   }
 
-  if (pythonFiles.length === 1) {
-    return pythonFiles[0].filePath;
+  if (candidateFiles.length === 1) {
+    return candidateFiles[0];
   }
 
   const activePath = vscode.window.activeTextEditor?.document.uri.fsPath;
-  const sorted = [...pythonFiles].sort((a, b) => {
+  const sorted = [...candidateFiles].sort((a, b) => {
     if (activePath) {
       const aActive = path.resolve(a.filePath) === path.resolve(activePath) ? 0 : 1;
       const bActive = path.resolve(b.filePath) === path.resolve(activePath) ? 0 : 1;
@@ -83,7 +96,7 @@ async function selectPythonEntrypoint(
         return aActive - bActive;
       }
     }
-    const commonNames = ['main.py', 'app.py', 'run.py', 'cli.py'];
+    const commonNames = ['main.py', 'app.py', 'run.py', 'cli.py', 'main.cpp', 'profile_target.py', 'profile_target.cpp'];
     const aCommon = commonNames.includes(path.basename(a.filePath)) ? 0 : 1;
     const bCommon = commonNames.includes(path.basename(b.filePath)) ? 0 : 1;
     if (aCommon !== bCommon) {
@@ -95,16 +108,16 @@ async function selectPythonEntrypoint(
   const picked = await vscode.window.showQuickPick(
     sorted.map((f) => ({
       label: f.relativePath,
-      description: `${f.lineCount} lines`,
-      filePath: f.filePath,
+      description: `${f.language.toUpperCase()} | ${f.lineCount} lines`,
+      entry: f,
     })),
     {
-      placeHolder: 'Select the Python entrypoint script to profile (executed in an isolated child process)',
+      placeHolder: 'Select the Python or C++ entrypoint file to profile in an isolated subprocess',
       ignoreFocusOut: true,
     }
   );
 
-  return picked?.filePath;
+  return picked?.entry;
 }
 
 export async function runProfileProjectCommand(
@@ -121,9 +134,13 @@ export async function runProfileProjectCommand(
     return false;
   }
 
-  const pythonFiles = scanSummary.files.filter((f) => f.language === 'python');
-  if (pythonFiles.length === 0) {
-    vscode.window.showInformationMessage('CostLens: No Python files found to profile.');
+  const executableCandidates = scanSummary.files.filter(
+    (f) =>
+      f.language === 'python' ||
+      (f.language === 'cpp' && ['.cpp', '.cc', '.cxx', '.c++'].includes(path.extname(f.filePath).toLowerCase()))
+  );
+  if (executableCandidates.length === 0) {
+    vscode.window.showInformationMessage('CostLens: No Python or C++ source files found to profile.');
     return false;
   }
 
@@ -137,25 +154,32 @@ export async function runProfileProjectCommand(
   const profilerMode = config.get<ProfilerMode>('profilerMode', 'auto');
   const cpuThreshold = config.get<number>('bottleneckCpuThresholdPercent', 15);
   const configuredPythonPath = config.get<string>('pythonPath', '');
+  const configuredCppCompiler = config.get<string>('cppCompilerPath', '');
+  const cppCompileFlags = config.get<string[]>('cppCompileFlags', ['-O2', '-std=c++17']);
   const timeoutMs = config.get<number>('executionTimeoutMs', 30000);
 
-  let entryFile: string | undefined;
+  let selectedEntry: ScannedFileInfo | undefined;
   try {
-    entryFile = await selectPythonEntrypoint(scanSummary.rootPath, pythonFiles, configuredEntry);
+    selectedEntry = await selectProfilingEntrypoint(
+      scanSummary.rootPath,
+      executableCandidates,
+      configuredEntry
+    );
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     vscode.window.showErrorMessage(`CostLens profiling entrypoint error: ${msg}`);
     return false;
   }
 
-  if (!entryFile) {
+  if (!selectedEntry) {
     return false;
   }
+  const entryFile = selectedEntry.filePath;
 
   let args: string[] = configuredArgs;
   if (configuredArgs.length === 0) {
     const argsInput = await vscode.window.showInputBox({
-      prompt: 'Optional CLI arguments for the profiled script (leave empty for none)',
+      prompt: 'Optional CLI arguments for the profiled target (leave empty for none)',
       placeHolder: 'e.g. --size 5000 --mode fast',
       ignoreFocusOut: true,
     });
@@ -166,13 +190,15 @@ export async function runProfileProjectCommand(
   }
 
   store.setProfiling();
-  logger.info(`Starting Python runtime profiling for ${entryFile} (mode: ${profilerMode})...`);
+  logger.info(
+    `Starting ${selectedEntry.language.toUpperCase()} runtime profiling for ${entryFile}...`
+  );
 
   try {
     const result = await vscode.window.withProgress(
       {
         location: vscode.ProgressLocation.Notification,
-        title: 'CostLens: Profiling Python runtime cost...',
+        title: `CostLens: Profiling ${selectedEntry.language === 'cpp' ? 'C++' : 'Python'} runtime cost...`,
         cancellable: true,
       },
       async (progress, token) => {
@@ -180,39 +206,66 @@ export async function runProfileProjectCommand(
         const cancelDisp = token.onCancellationRequested(() => controller.abort());
 
         try {
-          progress.report({ message: 'Checking Python & Scalene toolchain...' });
-          const toolchain = await detectPythonToolchain({
-            rootPath: scanSummary.rootPath,
-            configuredPythonPath,
-            timeoutMs,
-          });
+          let pythonToolchain;
+          let cppToolchain;
+          let rawProfile;
 
-          if (!toolchain.python) {
-            throw new Error(
-              'Python 3 interpreter not found. Install Python 3.10+ or set `costlens.pythonPath`.'
-            );
+          if (selectedEntry.language === 'cpp') {
+            progress.report({ message: 'Checking C++ compiler & Callgrind toolchain...' });
+            cppToolchain = await detectCppToolchain({
+              rootPath: scanSummary.rootPath,
+              configuredCompilerPath: configuredCppCompiler,
+              timeoutMs,
+            });
+            progress.report({
+              message: cppToolchain.callgrind.available
+                ? 'Compiling & profiling C++ target under Callgrind...'
+                : 'Compiling & timing C++ target in isolated temp build...',
+            });
+            rawProfile = await runCppRuntimeProfiler({
+              rootPath: scanSummary.rootPath,
+              entryFile,
+              args,
+              compileFlags: cppCompileFlags,
+              toolchain: cppToolchain,
+              bottleneckCpuThresholdPercent: cpuThreshold,
+              timeoutMs,
+              signal: controller.signal,
+            });
+          } else {
+            progress.report({ message: 'Checking Python & Scalene toolchain...' });
+            pythonToolchain = await detectPythonToolchain({
+              rootPath: scanSummary.rootPath,
+              configuredPythonPath,
+              timeoutMs,
+            });
+
+            if (!pythonToolchain.python) {
+              throw new Error(
+                'Python 3 interpreter not found. Install Python 3.10+ or set `costlens.pythonPath`.'
+              );
+            }
+
+            progress.report({
+              message: pythonToolchain.scalene.available
+                ? 'Running Scalene / runtime profiler in isolated subprocess...'
+                : 'Running built-in cProfile + tracemalloc profiler in isolated subprocess...',
+            });
+
+            rawProfile = await runPythonRuntimeProfiler({
+              rootPath: scanSummary.rootPath,
+              entryFile,
+              args,
+              toolchain: pythonToolchain,
+              mode: profilerMode,
+              bottleneckCpuThresholdPercent: cpuThreshold,
+              extensionPath,
+              timeoutMs,
+              signal: controller.signal,
+            });
           }
 
-          progress.report({
-            message: toolchain.scalene.available
-              ? 'Running Scalene / runtime profiler in isolated subprocess...'
-              : 'Running built-in cProfile + tracemalloc profiler in isolated subprocess...',
-          });
-
-          const rawProfile = await runPythonRuntimeProfiler({
-            rootPath: scanSummary.rootPath,
-            entryFile,
-            args,
-            toolchain,
-            mode: profilerMode,
-            bottleneckCpuThresholdPercent: cpuThreshold,
-            extensionPath,
-            timeoutMs,
-            signal: controller.signal,
-          });
-
           const snapshot = store.getSnapshot();
-          // Preserve only static findings as correlation input so repeated profiling runs do not duplicate runtime-only entries
           const staticFindings = snapshot.findings.filter(
             (f) => f.correlation?.status !== 'runtime-only'
           );
@@ -226,7 +279,8 @@ export async function runProfileProjectCommand(
           });
 
           return {
-            toolchain,
+            pythonToolchain,
+            cppToolchain,
             correlated: {
               ...correlated,
               findings: optimizedFindings,
@@ -238,8 +292,13 @@ export async function runProfileProjectCommand(
       }
     );
 
-    const { toolchain, correlated } = result;
-    store.setProfilingResult(correlated.profilingSummary, correlated.findings, toolchain);
+    const { pythonToolchain, cppToolchain, correlated } = result;
+    store.setProfilingResult(
+      correlated.profilingSummary,
+      correlated.findings,
+      pythonToolchain,
+      cppToolchain
+    );
 
     logger.info(
       `Runtime profiling complete in ${correlated.profilingSummary.durationMs} ms ` +

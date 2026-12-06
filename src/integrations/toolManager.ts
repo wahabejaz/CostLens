@@ -323,3 +323,245 @@ export async function detectPythonToolchain(options: {
     limitations,
   };
 }
+
+export interface CppCompilerSpec {
+  kind: 'clang++' | 'g++' | 'cl';
+  command: string;
+  displayPath: string;
+  version: string;
+}
+
+export interface CppToolStatus {
+  available: boolean;
+  command?: string;
+  version?: string;
+  installHint?: string;
+  reason?: string;
+}
+
+export interface CppToolchainStatus {
+  compiler: CppCompilerSpec | null;
+  clangAst: CppToolStatus;
+  clangTidy: CppToolStatus;
+  callgrind: CppToolStatus;
+  googleBenchmark: CppToolStatus;
+  compileCommandsPath?: string;
+  limitations: string[];
+}
+
+async function probeBinaryVersion(
+  command: string,
+  args: readonly string[],
+  timeoutMs: number
+): Promise<{ ok: boolean; output: string }> {
+  try {
+    const res = await runProcess(command, args, {
+      timeoutMs: Math.min(timeoutMs, 5000),
+    });
+    const combined = `${res.stdout}\n${res.stderr}`.trim();
+    return {
+      ok: res.exitCode === 0 && !res.timedOut,
+      output: combined,
+    };
+  } catch {
+    return { ok: false, output: '' };
+  }
+}
+
+function extractVersionString(output: string): string {
+  const match = /\b(\d+\.\d+(?:\.\d+)?)\b/.exec(output);
+  return match ? match[1] : 'unknown';
+}
+
+function getCompilerPathCandidates(configuredPath?: string): Array<{
+  kind: CppCompilerSpec['kind'];
+  command: string;
+}> {
+  const candidates: Array<{ kind: CppCompilerSpec['kind']; command: string }> = [];
+  if (configuredPath && configuredPath.trim().length > 0) {
+    const trimmed = configuredPath.trim();
+    const lower = path.basename(trimmed).toLowerCase();
+    const kind: CppCompilerSpec['kind'] = lower.includes('clang')
+      ? 'clang++'
+      : lower === 'cl' || lower === 'cl.exe'
+        ? 'cl'
+        : 'g++';
+    candidates.push({ kind, command: trimmed });
+  }
+
+  candidates.push(
+    { kind: 'clang++', command: 'clang++' },
+    { kind: 'g++', command: 'g++' }
+  );
+
+  if (isWindows()) {
+    const winClang = 'C:\\Program Files\\LLVM\\bin\\clang++.exe';
+    if (fs.existsSync(winClang)) {
+      candidates.push({ kind: 'clang++', command: winClang });
+    }
+    const msysGpp = 'C:\\msys64\\ucrt64\\bin\\g++.exe';
+    if (fs.existsSync(msysGpp)) {
+      candidates.push({ kind: 'g++', command: msysGpp });
+    }
+  }
+
+  return candidates;
+}
+
+/**
+ * Discovers installed C++ compilers and analysis/profiling tools (clang++, g++,
+ * clang-tidy, valgrind/callgrind, Google Benchmark, compile_commands.json)
+ * while degrading gracefully when optional native tools are absent.
+ */
+export async function detectCppToolchain(options: {
+  rootPath: string;
+  configuredCompilerPath?: string;
+  configuredClangTidyPath?: string;
+  timeoutMs?: number;
+}): Promise<CppToolchainStatus> {
+  const timeoutMs = options.timeoutMs ?? 15000;
+  const limitations: string[] = [];
+
+  let compiler: CppCompilerSpec | null = null;
+  for (const cand of getCompilerPathCandidates(options.configuredCompilerPath)) {
+    const probe = await probeBinaryVersion(cand.command, ['--version'], timeoutMs);
+    if (probe.ok) {
+      compiler = {
+        kind: cand.kind,
+        command: cand.command,
+        displayPath: cand.command,
+        version: extractVersionString(probe.output),
+      };
+      break;
+    }
+  }
+
+  const clangCmdCandidates = [
+    ...(compiler?.kind === 'clang++' ? [compiler.command] : []),
+    'clang++',
+    'clang',
+    ...(isWindows() && fs.existsSync('C:\\Program Files\\LLVM\\bin\\clang++.exe')
+      ? ['C:\\Program Files\\LLVM\\bin\\clang++.exe']
+      : []),
+  ];
+
+  let clangAst: CppToolStatus = {
+    available: false,
+    installHint: isWindows()
+      ? 'Install LLVM/Clang (`winget install LLVM.LLVM`)'
+      : 'Install Clang (`sudo apt install clang` or `brew install llvm`)',
+    reason: 'Clang not detected on PATH; built-in C++ structural AST/pattern analyzer will be used.',
+  };
+
+  for (const cmd of Array.from(new Set(clangCmdCandidates))) {
+    const probe = await probeBinaryVersion(cmd, ['--version'], timeoutMs);
+    if (probe.ok && /clang/i.test(probe.output)) {
+      clangAst = {
+        available: true,
+        command: cmd,
+        version: extractVersionString(probe.output),
+      };
+      break;
+    }
+  }
+
+  const tidyCmdCandidates = [
+    ...(options.configuredClangTidyPath?.trim() ? [options.configuredClangTidyPath.trim()] : []),
+    'clang-tidy',
+    ...(isWindows() && fs.existsSync('C:\\Program Files\\LLVM\\bin\\clang-tidy.exe')
+      ? ['C:\\Program Files\\LLVM\\bin\\clang-tidy.exe']
+      : []),
+  ];
+
+  let clangTidy: CppToolStatus = {
+    available: false,
+    installHint: isWindows()
+      ? 'Install LLVM/Clang (`winget install LLVM.LLVM`)'
+      : 'Install clang-tidy (`sudo apt install clang-tidy`)',
+    reason: 'clang-tidy not detected; built-in C++ performance linter rules will run instead.',
+  };
+
+  for (const cmd of Array.from(new Set(tidyCmdCandidates))) {
+    const probe = await probeBinaryVersion(cmd, ['--version'], timeoutMs);
+    if (probe.ok) {
+      clangTidy = {
+        available: true,
+        command: cmd,
+        version: extractVersionString(probe.output),
+      };
+      break;
+    }
+  }
+
+  let callgrind: CppToolStatus = {
+    available: false,
+    installHint: isWindows()
+      ? 'Run under WSL/Linux (`sudo apt install valgrind`) or import a `callgrind.out` file.'
+      : 'Install Valgrind (`sudo apt install valgrind`)',
+    reason: isWindows()
+      ? 'Valgrind Callgrind is not natively available on Windows; CostLens uses isolated timed execution fallback when a compiler is available.'
+      : 'Valgrind is not installed; CostLens will use isolated timed execution fallback when a compiler is available.',
+  };
+
+  if (!isWindows()) {
+    const valProbe = await probeBinaryVersion('valgrind', ['--version'], timeoutMs);
+    if (valProbe.ok) {
+      callgrind = {
+        available: true,
+        command: 'valgrind',
+        version: extractVersionString(valProbe.output),
+      };
+    }
+  }
+
+  let googleBenchmark: CppToolStatus = {
+    available: false,
+    installHint: 'Install Google Benchmark (`vcpkg install benchmark` or `sudo apt install libbenchmark-dev`)',
+    reason: 'Google Benchmark library not detected; CostLens uses its isolated C++ <chrono> benchmark harness.',
+  };
+
+  if (!isWindows()) {
+    const gbenchProbe = await probeBinaryVersion('pkg-config', ['--modversion', 'benchmark'], timeoutMs);
+    if (gbenchProbe.ok) {
+      googleBenchmark = {
+        available: true,
+        command: 'pkg-config',
+        version: extractVersionString(gbenchProbe.output),
+      };
+    }
+  }
+
+  const ccCandidate = path.join(options.rootPath, 'compile_commands.json');
+  const buildCcCandidate = path.join(options.rootPath, 'build', 'compile_commands.json');
+  const compileCommandsPath = fs.existsSync(ccCandidate)
+    ? ccCandidate
+    : fs.existsSync(buildCcCandidate)
+      ? buildCcCandidate
+      : undefined;
+
+  if (!compiler) {
+    limitations.push(
+      'No C++ compiler (clang++/g++) detected on PATH. C++ static analysis runs via built-in structural analysis, while C++ runtime profiling and benchmarking require an installed compiler.'
+    );
+  }
+  if (!clangAst.available) {
+    limitations.push(
+      `Clang AST dump unavailable (${clangAst.installHint}). Falling back to CostLens built-in C++ structural AST/complexity analyzer.`
+    );
+  }
+  if (!clangTidy.available) {
+    limitations.push(
+      `clang-tidy unavailable (${clangTidy.installHint}). Built-in C++ performance checks ran instead.`
+    );
+  }
+
+  return {
+    compiler,
+    clangAst,
+    clangTidy,
+    callgrind,
+    googleBenchmark,
+    compileCommandsPath,
+    limitations,
+  };
+}

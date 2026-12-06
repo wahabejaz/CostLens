@@ -1,4 +1,5 @@
 import * as path from 'path';
+import { CppStaticAnalysisRawResult } from '../integrations/cpp/cppStaticAnalyzer';
 import { PythonStaticAnalysisRawResult, RawRadonFileResult } from '../integrations/python/pythonStaticAnalyzer';
 import { toPosixPath } from '../utils/platform';
 import {
@@ -232,4 +233,215 @@ export function normalizePythonStaticAnalysis(options: {
   };
 
   return { summary, findings };
+}
+
+/**
+ * Normalizes raw C++ static analysis results into the CostLens Unified IR.
+ */
+export function normalizeCppStaticAnalysis(options: {
+  rootPath: string;
+  raw: CppStaticAnalysisRawResult;
+  durationMs: number;
+  cyclomaticThreshold?: number;
+}): NormalizedPythonAnalysis {
+  const ccThreshold = options.cyclomaticThreshold ?? 10;
+  const functions: AnalyzedFunctionSummary[] = [];
+  const findings: CostFinding[] = [];
+  const complexityDistribution: Record<string, number> = {};
+  const parseErrors: Array<{ relativePath: string; error: string }> = [];
+  let classesFound = 0;
+  let findingCounter = 1;
+
+  const nextId = (prefix: string) => `${prefix}-${findingCounter++}`;
+
+  for (const fileRes of options.raw.fileResults) {
+    const resolvedFile = path.resolve(fileRes.filePath);
+    const relativePath = makeRelative(options.rootPath, resolvedFile);
+
+    if (fileRes.error) {
+      parseErrors.push({ relativePath, error: fileRes.error });
+      continue;
+    }
+
+    classesFound += fileRes.classesCount;
+
+    for (const fn of fileRes.functions) {
+      functions.push({
+        language: 'cpp',
+        filePath: resolvedFile,
+        relativePath,
+        name: fn.name,
+        qualifiedName: fn.qualifiedName,
+        range: fn.range,
+        loopCount: fn.loopCount,
+        maxLoopDepth: fn.maxLoopDepth,
+        conditionalCount: fn.conditionalCount,
+        callCount: fn.callCount,
+        isRecursive: fn.isRecursive,
+        estimatedTimeComplexity: fn.estimatedTimeComplexity,
+        estimatedSpaceComplexity: fn.estimatedSpaceComplexity,
+        cyclomaticComplexity: fn.cyclomaticComplexity,
+        confidence: fn.confidence,
+        confidenceReason: fn.confidenceReason,
+      });
+
+      const bucket = classifyComplexityBucket(fn.estimatedTimeComplexity);
+      complexityDistribution[bucket] = (complexityDistribution[bucket] ?? 0) + 1;
+
+      if (fn.cyclomaticComplexity >= ccThreshold) {
+        const severity: FindingSeverity = fn.cyclomaticComplexity >= 20 ? 'high' : 'medium';
+        findings.push({
+          id: nextId('cpp-cc'),
+          language: 'cpp',
+          filePath: resolvedFile,
+          relativePath,
+          functionName: fn.qualifiedName,
+          range: fn.range,
+          category: 'high-complexity',
+          severity,
+          sourceTool: 'cpp-structural',
+          title: `High cyclomatic complexity (${fn.cyclomaticComplexity})`,
+          explanation: `C++ function \`${fn.qualifiedName}\` has estimated McCabe cyclomatic complexity ${fn.cyclomaticComplexity} (control-flow metric, NOT direct runtime cost).`,
+          rationale:
+            'High control-flow branching complicates compiler optimization, branch prediction, and hot-path maintenance.',
+          suggestedImprovement:
+            'Extract independent branches into focused inline/static helper functions or early returns.',
+          staticMetrics: {
+            isEstimate: true,
+            timeComplexity: fn.estimatedTimeComplexity,
+            spaceComplexity: fn.estimatedSpaceComplexity,
+            loopNestingDepth: fn.maxLoopDepth,
+            cyclomaticComplexity: fn.cyclomaticComplexity,
+            confidence: fn.confidence,
+            confidenceReason: fn.confidenceReason,
+          },
+          correlation: {
+            status: 'not-profiled',
+            explanation: 'Static control-flow metric only; run C++ profiling to confirm runtime impact.',
+          },
+        });
+      }
+    }
+
+    for (const rawFinding of fileRes.findings) {
+      findings.push({
+        id: nextId('cpp-ast'),
+        language: 'cpp',
+        filePath: resolvedFile,
+        relativePath,
+        functionName: rawFinding.functionName,
+        range: rawFinding.range,
+        category: rawFinding.category,
+        severity: rawFinding.severity,
+        sourceTool: rawFinding.sourceTool,
+        title: rawFinding.title,
+        explanation: rawFinding.explanation,
+        rationale: rawFinding.rationale,
+        suggestedImprovement: rawFinding.suggestedImprovement,
+        staticMetrics: rawFinding.staticMetrics,
+        correlation: {
+          status: 'not-profiled',
+          explanation: 'Static estimate only; execute Runtime Cost Profiler to confirm.',
+        },
+      });
+    }
+  }
+
+  findings.sort((a, b) => {
+    const sevDiff = SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity];
+    if (sevDiff !== 0) {
+      return sevDiff;
+    }
+    const fileDiff = a.relativePath.localeCompare(b.relativePath);
+    if (fileDiff !== 0) {
+      return fileDiff;
+    }
+    return a.range.start.line - b.range.start.line;
+  });
+
+  const summary: StaticAnalysisSummary = {
+    analyzedAt: new Date().toISOString(),
+    durationMs: options.durationMs,
+    filesAnalyzed: options.raw.fileResults.length - parseErrors.length,
+    functionsAnalyzed: functions.length,
+    classesFound,
+    complexityDistribution,
+    highPriorityCount: findings.filter((f) => f.severity === 'critical' || f.severity === 'high').length,
+    cpuConcernsCount: findings.filter((f) => CPU_CATEGORIES.has(f.category)).length,
+    memoryConcernsCount: findings.filter((f) => MEMORY_CATEGORIES.has(f.category)).length,
+    optimizationOpportunitiesCount: findings.filter((f) => Boolean(f.suggestedImprovement)).length,
+    functions,
+    parseErrors,
+    limitations: [
+      ...options.raw.limitations,
+      'C++ static analysis estimates symbolic complexity without executing code; actual runtime cost depends on compiler optimization level (-O2/-O3), inlining, and input sizes.',
+    ],
+  };
+
+  return { summary, findings };
+}
+
+/**
+ * Merges multiple language-specific NormalizedPythonAnalysis bundles (e.g. Python + C++)
+ * into a single project-wide StaticAnalysisSummary and sorted CostFinding list.
+ */
+export function mergeStaticAnalyses(
+  parts: readonly NormalizedPythonAnalysis[],
+  totalDurationMs: number
+): NormalizedPythonAnalysis {
+  if (parts.length === 1) {
+    return parts[0];
+  }
+  const complexityDistribution: Record<string, number> = {};
+  const functions: AnalyzedFunctionSummary[] = [];
+  const findings: CostFinding[] = [];
+  const parseErrors: Array<{ relativePath: string; error: string }> = [];
+  const limitations = new Set<string>();
+  let filesAnalyzed = 0;
+  let classesFound = 0;
+
+  for (const part of parts) {
+    filesAnalyzed += part.summary.filesAnalyzed;
+    classesFound += part.summary.classesFound;
+    functions.push(...part.summary.functions);
+    findings.push(...part.findings);
+    parseErrors.push(...part.summary.parseErrors);
+    for (const [bucket, count] of Object.entries(part.summary.complexityDistribution)) {
+      complexityDistribution[bucket] = (complexityDistribution[bucket] ?? 0) + count;
+    }
+    for (const lim of part.summary.limitations) {
+      limitations.add(lim);
+    }
+  }
+
+  findings.sort((a, b) => {
+    const sevDiff = SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity];
+    if (sevDiff !== 0) {
+      return sevDiff;
+    }
+    const fileDiff = a.relativePath.localeCompare(b.relativePath);
+    if (fileDiff !== 0) {
+      return fileDiff;
+    }
+    return a.range.start.line - b.range.start.line;
+  });
+
+  return {
+    findings,
+    summary: {
+      analyzedAt: new Date().toISOString(),
+      durationMs: totalDurationMs,
+      filesAnalyzed,
+      functionsAnalyzed: functions.length,
+      classesFound,
+      complexityDistribution,
+      highPriorityCount: findings.filter((f) => f.severity === 'critical' || f.severity === 'high').length,
+      cpuConcernsCount: findings.filter((f) => CPU_CATEGORIES.has(f.category)).length,
+      memoryConcernsCount: findings.filter((f) => MEMORY_CATEGORIES.has(f.category)).length,
+      optimizationOpportunitiesCount: findings.filter((f) => Boolean(f.suggestedImprovement)).length,
+      functions,
+      parseErrors,
+      limitations: Array.from(limitations),
+    },
+  };
 }
