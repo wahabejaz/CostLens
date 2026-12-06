@@ -9,6 +9,11 @@ import {
 import { isPathInsideRoot, resolveSafePath } from '../../security/pathValidator';
 import { runProcess } from '../../security/processRunner';
 import { CppToolchainStatus } from '../toolManager';
+import {
+  normalizeComparePath,
+  parseCompileCommandsJson,
+  resolveMsvcEnv,
+} from './cppBuildHelper';
 
 export interface RawCppFunctionInfo {
   name: string;
@@ -217,9 +222,9 @@ function extractFunctionsFromMaskedSource(
   const classMatches = maskedSource.match(/\b(?:class|struct)\s+[A-Za-z_][A-Za-z0-9_]*\b/g);
   const classesCount = classMatches ? classMatches.length : 0;
 
-  // Match function signatures ending with `{` (excluding control statements)
+  // Match function signatures ending with `{`, including trailing return types (`auto f(...) -> int`)
   const sigRegex =
-    /(?:^|[\n;{}])\s*(?:template\s*<[^>{};]*>\s*)?(?:[\w:*&<>,\s]+?\s+)?([A-Za-z_~][A-Za-z0-9_]*(?:::[A-Za-z_~][A-Za-z0-9_]*)?)\s*\(([^()]*)\)\s*(?:const\s*)?(?:noexcept\s*)?(?:override\s*)?(?:final\s*)?\{/gm;
+    /(?:^|[\n;{}])\s*(?:template\s*<[^>{};]*>\s*)?(?:[\w:*&<>,\s]+?\s+)?([A-Za-z_~][A-Za-z0-9_]*(?:::[A-Za-z_~][A-Za-z0-9_]*)?)\s*\(([^()]*)\)\s*(?:const\s*)?(?:noexcept(?:\s*\([^)]*\))?\s*)?(?:override\s*)?(?:final\s*)?(?:->\s*[^{\n;]+)?\{/gm;
 
   let match: RegExpExecArray | null;
   while ((match = sigRegex.exec(maskedSource)) !== null) {
@@ -511,7 +516,6 @@ export function analyzeCppSourceStructurally(
             confidenceReason: 'Detected non-reference STL container/string parameter in function signature.',
           },
         });
-        break;
       }
     }
 
@@ -1019,6 +1023,17 @@ export async function runCppStaticAnalyzers(options: {
     }
   }
 
+  const compileCommands = options.toolchain.compileCommandsPath
+    ? await parseCompileCommandsJson(options.toolchain.compileCommandsPath, rootPath)
+    : [];
+  const ccByFile = new Map(
+    compileCommands.map((cc) => [normalizeComparePath(cc.filePath), cc])
+  );
+  const msvcEnv =
+    options.toolchain.compiler?.kind === 'cl'
+      ? resolveMsvcEnv(options.toolchain.compiler.command)
+      : undefined;
+
   const fileResults: RawCppFileResult[] = [];
   let cLikeHeaders = 0;
 
@@ -1045,14 +1060,22 @@ export async function runCppStaticAnalyzers(options: {
     const isHeader = ['.h', '.hpp', '.hh', '.hxx', '.h++'].includes(
       path.extname(filePath).toLowerCase()
     );
+    const ccEntry = ccByFile.get(normalizeComparePath(filePath));
+    const astFlags =
+      ccEntry && ccEntry.flags.length > 0
+        ? ccEntry.flags.filter((f) => !f.startsWith('/'))
+        : ['-std=c++17', '-I', path.dirname(filePath), '-I', rootPath];
+    if (!astFlags.some((f) => f.startsWith('-std='))) {
+      astFlags.unshift('-std=c++17');
+    }
 
     // Optional Clang AST dump for translation units when clang is available
     if (options.toolchain.clangAst.available && options.toolchain.clangAst.command && !isHeader) {
       try {
         const clangRes = await runProcess(
           options.toolchain.clangAst.command,
-          ['-Xclang', '-ast-dump=json', '-fsyntax-only', '-std=c++17', filePath],
-          { cwd: rootPath, timeoutMs: Math.min(timeoutMs, 15000) }
+          ['-Xclang', '-ast-dump=json', '-fsyntax-only', ...astFlags, filePath],
+          { cwd: rootPath, env: msvcEnv, timeoutMs: Math.min(timeoutMs, 15000) }
         );
         if (clangRes.exitCode === 0 && clangRes.stdout.trim()) {
           const parsedAst = JSON.parse(clangRes.stdout) as ClangAstNode;
@@ -1083,12 +1106,12 @@ export async function runCppStaticAnalyzers(options: {
           '-checks=performance-*',
           ...(options.toolchain.compileCommandsPath
             ? ['-p', path.dirname(options.toolchain.compileCommandsPath)]
-            : ['--', '-std=c++17']),
+            : ['--', ...astFlags]),
         ];
         const tidyRes = await runProcess(
           options.toolchain.clangTidy.command,
           tidyArgs,
-          { cwd: rootPath, timeoutMs: Math.min(timeoutMs, 15000) }
+          { cwd: rootPath, env: msvcEnv, timeoutMs: Math.min(timeoutMs, 15000) }
         );
         const tidyFindings = parseClangTidyOutput(
           `${tidyRes.stdout}\n${tidyRes.stderr}`,

@@ -1,16 +1,22 @@
 import * as assert from 'assert';
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { parseGoogleBenchmarkJson, runCppOptimizationBenchmark } from '../../src/benchmarking/cppBenchmarkRunner';
 import { mergeStaticAnalyses, normalizeCppStaticAnalysis } from '../../src/core/costModel';
 import { correlateFindings } from '../../src/core/correlation';
-import { ProjectScanSummary } from '../../src/core/findings';
+import { CostFinding, ProjectScanSummary } from '../../src/core/findings';
 import {
   generateOptimizationSuggestions,
   prepareOptimizationCandidate,
 } from '../../src/core/optimizationEngine';
-import { parseCallgrindOutput } from '../../src/integrations/cpp/cppRuntimeProfiler';
 import {
+  parseCompileCommandsJson,
+  resolveCompanionCppSources,
+} from '../../src/integrations/cpp/cppBuildHelper';
+import { parseCallgrindOutput, runCppRuntimeProfiler } from '../../src/integrations/cpp/cppRuntimeProfiler';
+import {
+  analyzeCppSourceStructurally,
   classifyCppHeaderFlavor,
   parseClangAstJson,
   parseClangTidyOutput,
@@ -167,7 +173,8 @@ describe('Phase 6 — C++ Integration (Static Analysis, Callgrind, Optimizations
     assert.strictEqual(tidyFindings[0].sourceTool, 'clang-tidy');
   });
 
-  it('parses Callgrind output and correlates C++ hotspots with static findings', async () => {
+  it('parses Callgrind output and correlates C++ hotspots with static findings', async function () {
+    this.timeout(15000);
     const tc = await detectCppToolchain({ rootPath: fixtureRoot });
     const raw = await runCppStaticAnalyzers({
       rootPath: fixtureRoot,
@@ -226,7 +233,8 @@ describe('Phase 6 — C++ Integration (Static Analysis, Callgrind, Optimizations
     assert.ok(runtimeOnly);
   });
 
-  it('generates deterministic C++ optimization candidates without mutating source files', async () => {
+  it('generates deterministic C++ optimization candidates without mutating source files', async function () {
+    this.timeout(15000);
     const source = await fs.promises.readFile(inefficienciesPath, 'utf8');
     const tc = await detectCppToolchain({ rootPath: fixtureRoot });
     const raw = await runCppStaticAnalyzers({
@@ -273,7 +281,8 @@ describe('Phase 6 — C++ Integration (Static Analysis, Callgrind, Optimizations
     assert.strictEqual(diskAfter, source);
   });
 
-  it('parses Google Benchmark JSON, degrades gracefully without compiler, and builds C++ Reports A/B/C', async () => {
+  it('parses Google Benchmark JSON, degrades gracefully without compiler, and builds C++ Reports A/B/C', async function () {
+    this.timeout(15000);
     const origJson = JSON.stringify({
       benchmarks: [
         { name: 'BM_CountMatching/1000', run_type: 'iteration', real_time: 2400000, time_unit: 'ns' },
@@ -407,5 +416,213 @@ describe('Phase 6 — C++ Integration (Static Analysis, Callgrind, Optimizations
     const htmlC = renderOptimizationComparisonReportHtml(reportC, { includeExportButton: false });
     assert.ok(htmlC.includes('8.00x'));
     assert.ok(htmlC.includes('-O3 -std=c++17'));
+  });
+
+  it('detects multiple pass-by-value parameters and trailing return types (`auto f() -> int`)', () => {
+    const code = [
+      '#include <string>',
+      '#include <vector>',
+      '',
+      'auto combine_sizes(std::vector<int> first, std::string second) -> int {',
+      '    int total = static_cast<int>(first.size() + second.size());',
+      '    return total;',
+      '}',
+      '',
+    ].join('\n');
+
+    const res = analyzeCppSourceStructurally('/demo/trailing.cpp', code);
+    assert.strictEqual(res.functions.length, 1);
+    assert.strictEqual(res.functions[0].name, 'combine_sizes');
+    const passByValue = res.findings.filter((f) => f.title.includes('Pass-by-value'));
+    assert.strictEqual(passByValue.length, 2);
+    assert.ok(passByValue.some((f) => f.title.includes('first')));
+    assert.ok(passByValue.some((f) => f.title.includes('second')));
+  });
+
+  it('parses compile_commands.json flags, resolves multi-TU companions, and tests real compiler/clang-tidy when installed', async function () {
+    this.timeout(45000);
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'costlens-p6-native-'));
+    try {
+      const headerFile = path.join(tmpRoot, 'ops.h');
+      const helperCpp = path.join(tmpRoot, 'ops.cpp');
+      const mainCpp = path.join(tmpRoot, 'main.cpp');
+      const ccJson = path.join(tmpRoot, 'compile_commands.json');
+
+      const headerCode = [
+        '#pragma once',
+        '#include <iostream>',
+        '#include <vector>',
+        '',
+        'inline long long sum_header_items(const std::vector<int>& vals) {',
+        '    long long s = 0;',
+        '    for (int i = 0; i < 3; ++i) {',
+        '        std::cout << i << std::endl;',
+        '    }',
+        '    for (int v : vals) { s += v; }',
+        '    return s;',
+        '}',
+        '',
+      ].join('\n');
+
+      const helperCode = [
+        '#include "ops.h"',
+        'int companion_mul(int a, int b) {',
+        '    return a * b;',
+        '}',
+        '',
+      ].join('\n');
+
+      const mainCode = [
+        '#include <iostream>',
+        '#include <vector>',
+        '#include "ops.h"',
+        'int companion_mul(int a, int b);',
+        'int main() {',
+        '    std::vector<int> v{1, 2, 3};',
+        '    std::cout << sum_header_items(v) + companion_mul(3, 4) << "\\n";',
+        '    return 0;',
+        '}',
+        '',
+      ].join('\n');
+
+      await fs.promises.writeFile(headerFile, headerCode, 'utf8');
+      await fs.promises.writeFile(helperCpp, helperCode, 'utf8');
+      await fs.promises.writeFile(mainCpp, mainCode, 'utf8');
+      await fs.promises.writeFile(
+        ccJson,
+        JSON.stringify([
+          {
+            directory: tmpRoot,
+            file: mainCpp,
+            arguments: ['clang++', '-std=c++20', '-O2', '-DCOSTLENS_TEST=1', '-I', tmpRoot, mainCpp],
+          },
+          {
+            directory: tmpRoot,
+            file: helperCpp,
+            command: `g++ -std=c++20 -O2 -I"${tmpRoot}" -c ops.cpp`,
+          },
+        ]),
+        'utf8'
+      );
+
+      const parsedCc = await parseCompileCommandsJson(ccJson, tmpRoot);
+      assert.strictEqual(parsedCc.length, 2);
+      assert.ok(parsedCc[0].flags.includes('-std=c++20'));
+      assert.ok(parsedCc[0].flags.includes('-DCOSTLENS_TEST=1'));
+
+      const companions = await resolveCompanionCppSources(tmpRoot, mainCpp, parsedCc);
+      assert.strictEqual(companions.length, 1);
+      assert.strictEqual(path.resolve(companions[0]), path.resolve(helperCpp));
+
+      const tc = await detectCppToolchain({ rootPath: tmpRoot });
+
+      // Real clang-tidy verification if installed on host (e.g. VS BuildTools LLVM clang-tidy.exe)
+      if (tc.clangTidy.available) {
+        const tidyRaw = await runCppStaticAnalyzers({
+          rootPath: fixtureRoot,
+          filePaths: [inefficienciesPath],
+          toolchain: { ...tc, compileCommandsPath: undefined },
+        });
+        assert.ok(tidyRaw.fileResults[0].findings.length > 0);
+      }
+
+      // Real C++ compilation, header #include candidate staging, multi-TU linking & profiling if a compiler is installed
+      if (tc.compiler) {
+        const headerAnalysis = await runCppStaticAnalyzers({
+          rootPath: tmpRoot,
+          filePaths: [headerFile],
+          toolchain: tc,
+        });
+        const normHeader = normalizeCppStaticAnalysis({
+          rootPath: tmpRoot,
+          raw: headerAnalysis,
+          durationMs: 10,
+        });
+        const [endlFinding] = generateOptimizationSuggestions(
+          normHeader.findings.filter((f) => f.category === 'io-or-blocking'),
+          { rootPath: tmpRoot }
+        );
+        assert.ok(endlFinding?.optimization?.editPreview);
+
+        // Verify header candidate is compiled instead of original header, AND multi-TU (main.cpp + ops.cpp) links!
+        const benchRes = await runCppOptimizationBenchmark({
+          rootPath: tmpRoot,
+          finding: endlFinding,
+          sourceText: headerCode,
+          toolchain: tc,
+          entryFile: mainCpp,
+          runs: 2,
+          warmupRuns: 1,
+        });
+
+        assert.strictEqual(benchRes.correctnessStatus, 'passed', benchRes.correctnessDetails);
+        assert.ok(benchRes.candidateCode?.includes("'\\n'"));
+        assert.ok(!benchRes.candidateCode?.includes('std::endl'));
+        assert.ok(benchRes.benchmark);
+        assert.ok(benchRes.benchmark.runs === 2);
+
+        // Original header on disk must remain untouched
+        const headerAfter = await fs.promises.readFile(headerFile, 'utf8');
+        assert.strictEqual(headerAfter, headerCode);
+
+        // Prove #include "ops.h" resolves to staged header (not original header on disk):
+        // a candidate header change that alters return value must be detected as 'failed'
+        const brokenHeaderFinding: CostFinding = {
+          ...endlFinding,
+          id: 'broken-header-check',
+          optimization: {
+            ...endlFinding.optimization!,
+            editPreview: {
+              filePath: headerFile,
+              targetRange: { start: { line: 6, column: 1 }, end: { line: 6, column: 21 } },
+              originalSnippet: '    long long s = 0;',
+              suggestedSnippet: '    long long s = 999;',
+              isSafeAutoApply: false,
+            },
+          },
+        };
+        const brokenHeaderRes = await runCppOptimizationBenchmark({
+          rootPath: tmpRoot,
+          finding: brokenHeaderFinding,
+          sourceText: headerCode,
+          toolchain: tc,
+          entryFile: mainCpp,
+          runs: 1,
+          warmupRuns: 0,
+        });
+        assert.strictEqual(brokenHeaderRes.correctnessStatus, 'failed');
+
+        // Also test multi-TU runtime profiling fallback using real compiler
+        const profSummary = await runCppRuntimeProfiler({
+          rootPath: tmpRoot,
+          entryFile: mainCpp,
+          toolchain: tc,
+        });
+        assert.ok(profSummary.totalRunTimeMs >= 0);
+        assert.ok(profSummary.environment.compilerFlags?.includes('-std=c++20'));
+      }
+
+      // Verify advisory-only C++ findings (e.g., nested loop guidance) are NOT benchmarked
+      const rawNested = analyzeCppSourceStructurally(algorithmsPath, await fs.promises.readFile(algorithmsPath, 'utf8'));
+      const normNested = normalizeCppStaticAnalysis({
+        rootPath: fixtureRoot,
+        raw: { fileResults: [rawNested], limitations: [] },
+        durationMs: 10,
+      });
+      const nestedFinding = generateOptimizationSuggestions(
+        normNested.findings.filter((f) => f.category === 'nested-loop'),
+        { rootPath: fixtureRoot }
+      )[0];
+      assert.ok(nestedFinding);
+      const advRes = await runCppOptimizationBenchmark({
+        rootPath: fixtureRoot,
+        finding: nestedFinding,
+        toolchain: tc,
+      });
+      assert.strictEqual(advRes.correctnessStatus, 'inconclusive');
+      assert.strictEqual(advRes.benchmark, undefined);
+    } finally {
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
   });
 });
