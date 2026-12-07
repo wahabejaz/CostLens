@@ -247,6 +247,8 @@ export class DashboardTreeProvider implements vscode.TreeDataProvider<DashboardI
               opt.evidenceSource === 'profiler-confirmed'
                 ? 'Profiler-Confirmed'
                 : 'Static Estimate';
+            const kindTag =
+              opt.transformationKind === 'guidance-only' ? 'Guidance Only' : 'Code Transform';
             const benchTag =
               opt.correctnessStatus !== 'unverified'
                 ? opt.benchmark
@@ -255,9 +257,9 @@ export class DashboardTreeProvider implements vscode.TreeDataProvider<DashboardI
                 : '';
             const caveats = opt.edgeCaseWarnings.join(' ');
             return new DashboardItem(opt.title, 'detail', vscode.TreeItemCollapsibleState.None, {
-              description: `[${tag} | P${opt.priorityScore}${benchTag}] ${f.relativePath}:${f.range.start.line}`,
+              description: `[${tag} | ${kindTag} | P${opt.priorityScore}${benchTag}] ${f.relativePath}:${f.range.start.line}`,
               tooltip: [
-                `${tag} (Priority ${opt.priorityScore}/100, Category: ${opt.category})`,
+                `${tag} | ${kindTag} (Priority ${opt.priorityScore}/100, Category: ${opt.category})`,
                 `Rationale: ${opt.rationale}`,
                 opt.expectedComplexityDelta ? `Expected Delta: ${opt.expectedComplexityDelta}` : '',
                 opt.correctnessStatus !== 'unverified'
@@ -627,7 +629,9 @@ export class FindingsTreeProvider implements vscode.TreeDataProvider<FindingsTre
           : ` | ${opt.correctnessStatus.toUpperCase()}`
         : '';
     const optTag = opt
-      ? ` [${opt.evidenceSource === 'profiler-confirmed' ? 'Profiler-Confirmed' : 'Static Estimate'} | P${opt.priorityScore}${benchBadge}]`
+      ? ` [${opt.evidenceSource === 'profiler-confirmed' ? 'Profiler-Confirmed' : 'Static Estimate'} | ${
+          opt.transformationKind === 'guidance-only' ? 'Guidance Only' : 'Code Transform'
+        } | P${opt.priorityScore}${benchBadge}]`
       : '';
     const optNote = opt
       ? [

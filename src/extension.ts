@@ -9,6 +9,7 @@ import {
 import {
   CANDIDATE_URI_SCHEME,
   CostLensCandidateContentProvider,
+  runEditCandidateCommand,
   runOptimizeFunctionCommand,
 } from './commands/optimizeCode';
 import { runProfileProjectCommand } from './commands/profileProject';
@@ -120,6 +121,12 @@ export function activate(context: vscode.ExtensionContext): void {
       runOptimizeFunctionCommand(store, logger, candidateProvider, arg, context.extensionPath)
   );
 
+  const editCandidateCmd = vscode.commands.registerCommand(
+    'costlens.editCandidate',
+    (arg?: unknown) =>
+      runEditCandidateCommand(store, logger, candidateProvider, arg, context.extensionPath)
+  );
+
   const benchmarkCmd = vscode.commands.registerCommand(
     'costlens.benchmarkOptimization',
     (arg?: unknown) =>
@@ -188,6 +195,7 @@ export function activate(context: vscode.ExtensionContext): void {
     profileCmd,
     postReportCmd,
     optimizeCmd,
+    editCandidateCmd,
     benchmarkCmd,
     comparisonReportCmd,
     refreshCmd,

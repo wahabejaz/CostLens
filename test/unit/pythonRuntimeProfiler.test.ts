@@ -4,6 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import {
   buildScaleneCliArgs,
+  mergeScaleneAndBuiltin,
   parseScaleneJson,
   runPythonRuntimeProfiler,
 } from '../../src/integrations/python/pythonRuntimeProfiler';
@@ -113,6 +114,20 @@ describe('Python Runtime Profiling (Phase 3)', () => {
     const allocFn = summary.functions.find((f) => f.qualifiedName === 'allocate_and_sum');
     assert.ok(allocFn);
     assert.ok((allocFn.callCount ?? 0) >= 1);
+    // Global peakMemoryBytes must stay at summary level and not leak onto individual builtin functions
+    assert.strictEqual(allocFn.peakMemoryBytes, undefined);
+
+    // timeit measurement must be preserved on summary and matching function even with sibling imports
+    assert.ok(summary.timeit, 'Expected timeit measurement on RuntimeProfilingSummary');
+    assert.strictEqual(summary.timeit.error, undefined);
+    assert.strictEqual(summary.timeit.targetFunction, 'fast_helper');
+    assert.strictEqual(summary.timeit.iterations, 2);
+    assert.strictEqual(summary.timeit.samplesMs.length, 3);
+    assert.ok(summary.timeit.medianPerIterMs >= 0);
+
+    const fastFn = summary.functions.find((f) => f.qualifiedName === 'fast_helper');
+    assert.ok(fastFn?.timeit);
+    assert.strictEqual(fastFn.timeit.targetFunction, 'fast_helper');
   });
 
   it('falls back gracefully to cProfile+tracemalloc in auto mode when Scalene is unavailable', async function () {
@@ -306,5 +321,189 @@ describe('Python Runtime Profiling (Phase 3)', () => {
     } finally {
       await fs.promises.rm(tmpRoot, { recursive: true, force: true });
     }
+  });
+
+  it('does not double-execute scripts when Scalene succeeds with samples', async function () {
+    this.timeout(25000);
+    const toolchain = await detectPythonToolchain({ rootPath: fixtureRoot });
+    if (!toolchain.python || !toolchain.scalene.available) {
+      this.skip();
+      return;
+    }
+
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'costlens-no-double-exec-'));
+    try {
+      const counterFile = path.join(tmpRoot, 'exec_log.txt');
+      const scriptPath = path.join(tmpRoot, 'single_exec_target.py');
+      await fs.promises.writeFile(
+        scriptPath,
+        [
+          'from pathlib import Path',
+          `LOG = Path(r"${counterFile}")`,
+          'def heavy_loop():',
+          '    total = 0',
+          '    for i in range(600000):',
+          '        total += (i * 7) % 13',
+          '    return total',
+          'if __name__ == "__main__":',
+          '    with LOG.open("a", encoding="utf-8") as fh:',
+          '        fh.write("run\\n")',
+          '    print(heavy_loop())',
+        ].join('\n'),
+        'utf8'
+      );
+
+      const summary = await runPythonRuntimeProfiler({
+        rootPath: tmpRoot,
+        entryFile: scriptPath,
+        toolchain,
+        mode: 'auto',
+      });
+
+      const logLines = (await fs.promises.readFile(counterFile, 'utf8'))
+        .trim()
+        .split(/\r?\n/)
+        .filter(Boolean);
+
+      if (summary.functions.some((f) => f.sourceProfiler === 'scalene')) {
+        assert.strictEqual(
+          logLines.length,
+          1,
+          `Expected script to execute once under Scalene, ran ${logLines.length} times`
+        );
+      }
+    } finally {
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('attributes CPU by self-time rather than cumulative time so thin wrappers are not false bottlenecks', async function () {
+    this.timeout(20000);
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'costlens-self-cpu-'));
+    try {
+      const scriptPath = path.join(tmpRoot, 'wrapper_vs_worker.py');
+      await fs.promises.writeFile(
+        scriptPath,
+        [
+          'def heavy_worker():',
+          '    acc = 0',
+          '    for i in range(400000):',
+          '        acc += (i * 3) % 19',
+          '    return acc',
+          '',
+          'def thin_wrapper():',
+          '    return heavy_worker()',
+          '',
+          'if __name__ == "__main__":',
+          '    print(thin_wrapper())',
+        ].join('\n'),
+        'utf8'
+      );
+
+      const toolchain = await detectPythonToolchain({ rootPath: tmpRoot });
+      assert.ok(toolchain.python);
+
+      const summary = await runPythonRuntimeProfiler({
+        rootPath: tmpRoot,
+        entryFile: scriptPath,
+        toolchain,
+        mode: 'builtin',
+        bottleneckCpuThresholdPercent: 15,
+      });
+
+      const wrapper = summary.functions.find((f) => f.qualifiedName === 'thin_wrapper');
+      const worker = summary.functions.find((f) => f.qualifiedName === 'heavy_worker');
+      assert.ok(wrapper && worker);
+      assert.ok((wrapper.selfCpuPercent ?? wrapper.cpuPercent) < 15, `Wrapper self CPU should be low, got ${wrapper.cpuPercent}%`);
+      assert.strictEqual(wrapper.confirmedBottleneck, false, 'Thin wrapper should not be confirmed bottleneck');
+      assert.ok((wrapper.cumulativeCpuPercent ?? 0) > (wrapper.selfCpuPercent ?? 0));
+      assert.ok(worker.cpuPercent >= 15, `Worker self CPU should dominate, got ${worker.cpuPercent}%`);
+      assert.strictEqual(worker.confirmedBottleneck, true);
+      assert.strictEqual(wrapper.peakMemoryBytes, undefined);
+      assert.strictEqual(worker.peakMemoryBytes, undefined);
+    } finally {
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('merges Scalene and builtin metrics without colliding on identical short method names', () => {
+    const filePath = path.join(fixtureRoot, 'classes.py');
+    const scaleneData = parseScaleneJson(
+      {
+        elapsed_time_sec: 1.0,
+        max_footprint_mb: 16,
+        files: {
+          [filePath]: {
+            functions: [
+              {
+                line: 'def process(self):',
+                lineno: 12,
+                n_cpu_percent_python: 4.0,
+                n_peak_mb: 1.0,
+              },
+              {
+                line: 'def process(self):',
+                lineno: 34,
+                n_cpu_percent_python: 62.0,
+                n_peak_mb: 8.0,
+              },
+            ],
+          },
+        },
+      },
+      { rootPath: fixtureRoot, bottleneckCpuThresholdPercent: 15 }
+    );
+
+    const merged = mergeScaleneAndBuiltin(
+      fixtureRoot,
+      scaleneData,
+      {
+        error: null,
+        entryFile: filePath,
+        totalRunTimeMs: 1000,
+        peakMemoryBytes: 16 * 1024 * 1024,
+        functions: [
+          {
+            filePath,
+            name: 'process',
+            qualifiedName: 'Alpha.process',
+            range: { start: { line: 10, column: 5 }, end: { line: 18, column: 20 } },
+            selfTimeMs: 40,
+            totalTimeMs: 40,
+            cpuPercent: 4,
+            selfCpuPercent: 4,
+            cumulativeCpuPercent: 4,
+            allocatedBytes: 1024,
+            peakMemoryBytes: null,
+            callCount: 1,
+          },
+          {
+            filePath,
+            name: 'process',
+            qualifiedName: 'Beta.process',
+            range: { start: { line: 30, column: 5 }, end: { line: 42, column: 20 } },
+            selfTimeMs: 620,
+            totalTimeMs: 620,
+            cpuPercent: 62,
+            selfCpuPercent: 62,
+            cumulativeCpuPercent: 62,
+            allocatedBytes: 4096,
+            peakMemoryBytes: null,
+            callCount: 1,
+          },
+        ],
+      },
+      15
+    );
+
+    const alpha = merged.functions.find((f) => f.qualifiedName === 'Alpha.process');
+    const beta = merged.functions.find((f) => f.qualifiedName === 'Beta.process');
+    assert.ok(alpha && beta);
+    assert.strictEqual(alpha.cpuPercent, 4);
+    assert.strictEqual(alpha.confirmedBottleneck, false);
+    assert.strictEqual(alpha.peakMemoryBytes, 1024 * 1024);
+    assert.strictEqual(beta.cpuPercent, 62);
+    assert.strictEqual(beta.confirmedBottleneck, true);
+    assert.strictEqual(beta.peakMemoryBytes, 8 * 1024 * 1024);
   });
 });
