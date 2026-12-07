@@ -2,7 +2,15 @@ import * as assert from 'assert';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { parseGoogleBenchmarkJson, runCppOptimizationBenchmark } from '../../src/benchmarking/cppBenchmarkRunner';
+import {
+  benchmarkOptimizationBatch,
+} from '../../src/benchmarking/benchmarkRunner';
+import {
+  parseGoogleBenchmarkJson,
+  runCppOptimizationBenchmark,
+  verifyGoogleBenchmarkCorrectness,
+} from '../../src/benchmarking/cppBenchmarkRunner';
+import { detectCppToolchain, detectPythonToolchain } from '../../src/integrations/toolManager';
 import { mergeStaticAnalyses, normalizeCppStaticAnalysis } from '../../src/core/costModel';
 import { correlateFindings } from '../../src/core/correlation';
 import { CostFinding, ProjectScanSummary } from '../../src/core/findings';
@@ -11,8 +19,10 @@ import {
   prepareOptimizationCandidate,
 } from '../../src/core/optimizationEngine';
 import {
+  buildCppCompileArgs,
   parseCompileCommandsJson,
   resolveCompanionCppSources,
+  translateFlagForMsvc,
 } from '../../src/integrations/cpp/cppBuildHelper';
 import { parseCallgrindOutput, runCppRuntimeProfiler } from '../../src/integrations/cpp/cppRuntimeProfiler';
 import {
@@ -22,7 +32,6 @@ import {
   parseClangTidyOutput,
   runCppStaticAnalyzers,
 } from '../../src/integrations/cpp/cppStaticAnalyzer';
-import { detectCppToolchain } from '../../src/integrations/toolManager';
 import {
   renderOptimizationComparisonReportHtml,
   renderPostExecutionReportHtml,
@@ -621,6 +630,144 @@ describe('Phase 6 — C++ Integration (Static Analysis, Callgrind, Optimizations
       });
       assert.strictEqual(advRes.correctnessStatus, 'inconclusive');
       assert.strictEqual(advRes.benchmark, undefined);
+
+      // Google Benchmark correctness verification checks
+      const gbFail = verifyGoogleBenchmarkCorrectness({
+        originalJsonText: JSON.stringify({ benchmarks: [{ name: 'BM_A', real_time: 10 }] }),
+        optimizedJsonText: JSON.stringify({
+          benchmarks: [{ name: 'BM_A', error_occurred: true, error_message: 'assertion failed' }],
+        }),
+      });
+      assert.strictEqual(gbFail.status, 'failed');
+
+      const gbMissing = verifyGoogleBenchmarkCorrectness({
+        originalJsonText: JSON.stringify({ benchmarks: [{ name: 'BM_A', real_time: 10 }] }),
+        optimizedJsonText: JSON.stringify({ benchmarks: [{ name: 'BM_Other', real_time: 5 }] }),
+      });
+      assert.strictEqual(gbMissing.status, 'failed');
+
+      const gbNoTests = verifyGoogleBenchmarkCorrectness({
+        originalJsonText: JSON.stringify({ benchmarks: [{ name: 'BM_A', real_time: 10 }] }),
+        optimizedJsonText: JSON.stringify({ benchmarks: [{ name: 'BM_A', real_time: 5 }] }),
+      });
+      assert.strictEqual(gbNoTests.status, 'inconclusive');
+
+      const gbWithTests = verifyGoogleBenchmarkCorrectness({
+        originalJsonText: JSON.stringify({ benchmarks: [{ name: 'BM_A', real_time: 10 }] }),
+        optimizedJsonText: JSON.stringify({ benchmarks: [{ name: 'BM_A', real_time: 5 }] }),
+        externalTestsPassed: true,
+      });
+      assert.strictEqual(gbWithTests.status, 'passed');
+
+      // MSVC flag translation & PDB containment check
+      assert.strictEqual(translateFlagForMsvc('-std=c++20'), '/std:c++20');
+      assert.strictEqual(translateFlagForMsvc('-O3'), '/O2');
+      assert.strictEqual(translateFlagForMsvc('-O1'), '/O1');
+      assert.strictEqual(translateFlagForMsvc('-Wall'), '/W4');
+      const msvcArgs = buildCppCompileArgs({
+        compiler: { kind: 'cl', command: 'cl.exe', displayPath: 'cl.exe', version: '19.44' },
+        compileFlags: ['-O2', '-std=c++20', '-g', '-DFOO=1'],
+        sources: [mainCpp, helperCpp],
+        includeDirs: [tmpRoot],
+        outputExe: path.join(tmpRoot, 'out.exe'),
+        objDir: path.join(tmpRoot, 'obj'),
+      });
+      assert.ok(msvcArgs.includes('/std:c++20'));
+      assert.ok(msvcArgs.includes('/DFOO=1'));
+      assert.ok(msvcArgs.some((a) => a.startsWith('/Fd') && a.endsWith('costlens.pdb')));
+
+      // Companion discovery skips `test/` dir, `auto main() -> int`, `BENCHMARK_MAIN()`,
+      // while keeping files whose only `main` mention is in a comment
+      await fs.promises.mkdir(path.join(tmpRoot, 'tests'), { recursive: true });
+      await fs.promises.writeFile(
+        path.join(tmpRoot, 'tests', 'test_unit.cpp'),
+        'void run_tests() {}',
+        'utf8'
+      );
+      await fs.promises.writeFile(
+        path.join(tmpRoot, 'other_main.cpp'),
+        'auto main() -> int { return 0; }',
+        'utf8'
+      );
+      await fs.promises.writeFile(
+        path.join(tmpRoot, 'comment_only_main.cpp'),
+        '// int main() { return 0; }\nint helper_two() { return 2; }\n',
+        'utf8'
+      );
+      const discovered = await resolveCompanionCppSources(tmpRoot, mainCpp);
+      assert.ok(discovered.some((p) => p.endsWith('ops.cpp')));
+      assert.ok(discovered.some((p) => p.endsWith('comment_only_main.cpp')));
+      assert.ok(!discovered.some((p) => p.endsWith('other_main.cpp')));
+      assert.ok(!discovered.some((p) => p.endsWith('test_unit.cpp')));
+
+      // Mixed Python + C++ batch benchmarking verification
+      const pyScript = path.join(tmpRoot, 'py_work.py');
+      await fs.promises.writeFile(
+        pyScript,
+        [
+          'def slow_fib(n):',
+          '    if n <= 1:',
+          '        return n',
+          '    return slow_fib(n - 1) + slow_fib(n - 2)',
+          '',
+          'if __name__ == "__main__":',
+          '    print(slow_fib(24))',
+          '',
+        ].join('\n'),
+        'utf8'
+      );
+      const pyFindingRaw: CostFinding = {
+        id: 'mixed-py-fib',
+        language: 'python',
+        filePath: pyScript,
+        relativePath: 'py_work.py',
+        functionName: 'slow_fib',
+        range: { start: { line: 1, column: 1 }, end: { line: 4, column: 41 } },
+        category: 'recursion',
+        severity: 'critical',
+        sourceTool: 'python-ast',
+        title: 'Unmemoized branching recursion in slow_fib',
+        explanation: 'Exponential recursion.',
+        rationale: 'Recomputes subproblems.',
+        suggestedImprovement: 'Use @functools.lru_cache.',
+      };
+      const [pyEnriched] = generateOptimizationSuggestions([pyFindingRaw], { rootPath: tmpRoot });
+      const pyToolchain = await detectPythonToolchain({ rootPath: tmpRoot });
+
+      if (tc.compiler && pyToolchain.python) {
+        const cppHeaderFindings = normalizeCppStaticAnalysis({
+          rootPath: tmpRoot,
+          raw: await runCppStaticAnalyzers({
+            rootPath: tmpRoot,
+            filePaths: [headerFile],
+            toolchain: tc,
+          }),
+          durationMs: 10,
+        }).findings.filter((f) => f.category === 'io-or-blocking');
+        const [cppEnriched] = generateOptimizationSuggestions(cppHeaderFindings, { rootPath: tmpRoot });
+
+        // Note: batch runs each language target with its own entry or function-level fallback
+        const pyBatch = await benchmarkOptimizationBatch({
+          rootPath: tmpRoot,
+          findings: [pyEnriched],
+          toolchain: pyToolchain,
+          entryFile: pyScript,
+          runs: 2,
+          warmupRuns: 1,
+          testMode: 'none',
+        });
+        assert.strictEqual(pyBatch.summary.passedCount, 1);
+
+        const cppBatch = await benchmarkOptimizationBatch({
+          rootPath: tmpRoot,
+          findings: [cppEnriched],
+          cppToolchain: tc,
+          entryFile: mainCpp,
+          runs: 2,
+          warmupRuns: 1,
+        });
+        assert.strictEqual(cppBatch.summary.passedCount, 1);
+      }
     } finally {
       await fs.promises.rm(tmpRoot, { recursive: true, force: true });
     }
