@@ -97,14 +97,9 @@ function extractCompilerFlagsFromTokens(
       const next = tokens[i + 1];
       if (next) {
         const resolved = path.isAbsolute(next) ? next : path.resolve(baseDir, next);
-        const flag = tok === '-isystem' ? `-isystem` : `${tok}${resolved}`;
-        if (tok === '-isystem') {
-          flags.push('-isystem', resolved);
-          includeFlags.push('-isystem', resolved);
-        } else {
-          flags.push(flag);
-          includeFlags.push(flag);
-        }
+        const flag = tok === '/I' ? `/I${resolved}` : `-I${resolved}`;
+        flags.push(flag);
+        includeFlags.push(flag);
         i++;
       }
       continue;
@@ -134,7 +129,10 @@ function extractCompilerFlagsFromTokens(
       tok.startsWith('-D') ||
       tok.startsWith('/D') ||
       /^-O[0-3s]$/.test(tok) ||
-      /^\/O[12dxt]$/.test(tok)
+      /^\/O[12dxt]$/.test(tok) ||
+      tok === '-Wall' ||
+      tok === '-Wextra' ||
+      tok === '-Werror'
     ) {
       flags.push(tok);
     }
@@ -218,6 +216,20 @@ export function normalizeComparePath(p: string): string {
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
+function stripCppCommentsForScan(text: string): string {
+  return text
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/\/\/[^\r\n]*/g, ' ');
+}
+
+function hasMainEntrypoint(text: string): boolean {
+  const stripped = stripCppCommentsForScan(text);
+  return (
+    /\b(?:int|void|auto)\s+(?:main|wmain|_tmain)\s*\(/.test(stripped) ||
+    /\bBENCHMARK_MAIN\s*\(/.test(stripped)
+  );
+}
+
 /**
  * Discovers companion `.cpp`/`.cc`/`.cxx` translation units in `rootPath` (or
  * `compile_commands.json`) that do not define `main(`, so multi-source C++ projects
@@ -228,7 +240,10 @@ export async function resolveCompanionCppSources(
   entryFile: string,
   compileCommands?: readonly CompileCommandInfo[]
 ): Promise<string[]> {
+  const rootResolved = path.resolve(rootPath);
   const entryNorm = normalizeComparePath(entryFile);
+  const entryRel = path.relative(rootResolved, path.resolve(entryFile)).replace(/\\/g, '/').toLowerCase();
+  const entryInTestDir = /(?:^|\/)(?:test|tests)\//.test(entryRel);
   const candidates = new Set<string>();
 
   if (compileCommands && compileCommands.length > 0) {
@@ -248,7 +263,8 @@ export async function resolveCompanionCppSources(
       }
       for (const ent of entries) {
         if (ent.isDirectory()) {
-          if (!SKIP_DIRS.has(ent.name)) {
+          const isTestSubdir = ent.name.toLowerCase() === 'test' || ent.name.toLowerCase() === 'tests';
+          if (!SKIP_DIRS.has(ent.name) && (!isTestSubdir || entryInTestDir)) {
             await walk(path.join(dir, ent.name));
           }
           continue;
@@ -264,14 +280,14 @@ export async function resolveCompanionCppSources(
         }
       }
     };
-    await walk(path.resolve(rootPath));
+    await walk(rootResolved);
   }
 
   const companions: string[] = [];
   for (const filePath of candidates) {
     try {
       const text = await fs.promises.readFile(filePath, 'utf8');
-      if (!/\b(?:int|void)\s+main\s*\(/.test(text)) {
+      if (!hasMainEntrypoint(text)) {
         companions.push(filePath);
       }
     } catch {
@@ -368,9 +384,12 @@ function pickLatestVersionDir(parentDir: string): string | undefined {
 export function resolveMsvcEnv(clCommand: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   const binDir = path.dirname(path.resolve(clCommand));
+  const targetArchFolder = path.basename(binDir).toLowerCase();
+  const archSubdir =
+    targetArchFolder === 'x86' || targetArchFolder === 'arm64' ? targetArchFolder : 'x64';
   const msvcRoot = path.resolve(binDir, '..', '..', '..');
   const vcInclude = path.join(msvcRoot, 'include');
-  const vcLibX64 = path.join(msvcRoot, 'lib', 'x64');
+  const vcLibArch = path.join(msvcRoot, 'lib', archSubdir);
 
   const includeDirs: string[] = [];
   const libDirs: string[] = [];
@@ -378,8 +397,8 @@ export function resolveMsvcEnv(clCommand: string): NodeJS.ProcessEnv {
   if (fs.existsSync(vcInclude)) {
     includeDirs.push(vcInclude);
   }
-  if (fs.existsSync(vcLibX64)) {
-    libDirs.push(vcLibX64);
+  if (fs.existsSync(vcLibArch)) {
+    libDirs.push(vcLibArch);
   }
 
   const sdkIncludeBase = 'C:\\Program Files (x86)\\Windows Kits\\10\\Include';
@@ -397,7 +416,7 @@ export function resolveMsvcEnv(clCommand: string): NodeJS.ProcessEnv {
   }
   if (sdkLibVer) {
     for (const sub of ['ucrt', 'um']) {
-      const p = path.join(sdkLibVer, sub, 'x64');
+      const p = path.join(sdkLibVer, sub, archSubdir);
       if (fs.existsSync(p)) {
         libDirs.push(p);
       }
@@ -417,9 +436,12 @@ export function resolveMsvcEnv(clCommand: string): NodeJS.ProcessEnv {
   return env;
 }
 
-function translateFlagForMsvc(flag: string): string | undefined {
+export function translateFlagForMsvc(flag: string): string | undefined {
   if (flag === '-O2' || flag === '-O3') {
     return '/O2';
+  }
+  if (flag === '-O1' || flag === '-Os') {
+    return '/O1';
   }
   if (flag === '-O0') {
     return '/Od';
@@ -427,7 +449,13 @@ function translateFlagForMsvc(flag: string): string | undefined {
   if (flag === '-g') {
     return '/Zi';
   }
-  if (flag === '-std=c++14') {
+  if (flag === '-Wall' || flag === '-Wextra') {
+    return '/W4';
+  }
+  if (flag === '-Werror') {
+    return '/WX';
+  }
+  if (flag === '-std=c++11' || flag === '-std=c++14') {
     return '/std:c++14';
   }
   if (flag === '-std=c++17') {
@@ -464,6 +492,7 @@ export function buildCppCompileArgs(options: {
   extraFlags?: readonly string[];
 }): string[] {
   const { compiler, compileFlags, sources, includeDirs, outputExe, objDir, extraFlags } = options;
+  const uniqueIncludes = Array.from(new Set(includeDirs.map((d) => path.resolve(d))));
 
   if (compiler.kind === 'cl') {
     const translated = [...compileFlags, ...(extraFlags ?? [])]
@@ -473,22 +502,25 @@ export function buildCppCompileArgs(options: {
     if (!args.some((a) => a.startsWith('/std:'))) {
       args.push('/std:c++17');
     }
-    if (!args.some((a) => a.startsWith('/O'))) {
+    if (!args.some((a) => /^\/O[12dxt]$/.test(a))) {
       args.push('/O2');
     }
-    for (const dir of includeDirs) {
+    for (const dir of uniqueIncludes) {
       args.push(`/I${dir}`);
     }
     if (objDir) {
       const normalizedObj = objDir.endsWith('\\') || objDir.endsWith('/') ? objDir : `${objDir}\\`;
       args.push(`/Fo${normalizedObj}`);
+      if (args.includes('/Zi')) {
+        args.push(`/Fd${path.join(objDir, 'costlens.pdb')}`);
+      }
     }
     args.push(`/Fe${outputExe}`, ...sources);
     return args;
   }
 
   const args = [...compileFlags, ...(extraFlags ?? [])];
-  for (const dir of includeDirs) {
+  for (const dir of uniqueIncludes) {
     args.push('-I', dir);
   }
   args.push(...sources, '-o', outputExe);
