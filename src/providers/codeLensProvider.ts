@@ -13,6 +13,9 @@ function buildOptimizeLens(range: vscode.Range, fnFindings: readonly CostFinding
   const opt = best.optimization!;
   const evidenceTag =
     opt.evidenceSource === 'profiler-confirmed' ? 'Profiler-Confirmed' : 'Static Estimate';
+  const kindTag = opt.transformationKind === 'guidance-only' ? 'Guidance Only' : 'Code Transform';
+  const actionLabel =
+    opt.transformationKind === 'guidance-only' ? 'Review Guidance' : 'Optimize This Function';
   const caveat = opt.edgeCaseWarnings[0] ? ` | Caveat: ${opt.edgeCaseWarnings[0]}` : '';
   const extraCount = ranked.length > 1 ? ` (+${ranked.length - 1} more)` : '';
   const benchTag =
@@ -22,7 +25,7 @@ function buildOptimizeLens(range: vscode.Range, fnFindings: readonly CostFinding
         : ` | ${opt.correctnessStatus.toUpperCase()}`
       : '';
   return new vscode.CodeLens(range, {
-    title: `Optimize This Function: ${opt.title} [${evidenceTag}${benchTag}]${extraCount}`,
+    title: `${actionLabel}: ${opt.title} [${evidenceTag} | ${kindTag}${benchTag}]${extraCount}`,
     command: 'costlens.optimizeFunction',
     arguments: [best.id],
     tooltip: `${opt.rationale}${caveat}`,

@@ -9,9 +9,22 @@ import {
   OptimizationCategory,
   OptimizationEditPreview,
   OptimizationSuggestion,
+  OptimizationTransformationKind,
   SourceRange,
   SupportedLanguage,
 } from './findings';
+import {
+  analyzeLoopHoistSafety,
+  analyzeSwapSortSafety,
+  collectAssignedOrMutatedVars,
+  findEnclosingLoopBlock,
+  findPythonImportInsertLine,
+  isCommentOnlyPreview,
+  isStringVarSafeForJoin,
+  maskPythonStringsAndComments,
+  replaceExpressionInCodeOnly,
+  rewriteMembershipInCodeOnly,
+} from './pythonRefactor';
 
 export interface OptimizationEngineOptions {
   rootPath?: string;
@@ -105,48 +118,6 @@ function getLineSlice(
       end: { line: clampedEnd, column: (lines[clampedEnd - 1]?.length ?? 0) + 1 },
     },
   };
-}
-
-function findEnclosingLoopStartLine(lines: string[], targetLine1Based: number): number | undefined {
-  const idx = Math.min(targetLine1Based - 1, lines.length - 1);
-  if (idx < 0) {
-    return undefined;
-  }
-  const targetIndent = (/^(\s*)/.exec(lines[idx])?.[1] ?? '').length;
-  for (let i = idx - 1; i >= 0; i--) {
-    const line = lines[i];
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) {
-      continue;
-    }
-    const indent = (/^(\s*)/.exec(line)?.[1] ?? '').length;
-    if (indent < targetIndent && /^(?:async\s+for|for|while)\b/.test(trimmed)) {
-      return i + 1;
-    }
-    if (indent < targetIndent && /^(?:async\s+def|def|class)\b/.test(trimmed)) {
-      break;
-    }
-  }
-  return undefined;
-}
-
-function findBlockEndLine(lines: string[], startLine1Based: number): number {
-  const startIdx = startLine1Based - 1;
-  const headerIndent = (/^(\s*)/.exec(lines[startIdx] ?? '')?.[1] ?? '').length;
-  let endIdx = startIdx;
-  for (let i = startIdx + 1; i < lines.length; i++) {
-    const line = lines[i];
-    const trimmed = line.trim();
-    if (!trimmed) {
-      continue;
-    }
-    const indent = (/^(\s*)/.exec(line)?.[1] ?? '').length;
-    if (indent <= headerIndent) {
-      break;
-    }
-    endIdx = i;
-  }
-  return endIdx + 1;
 }
 
 function makeEditPreview(
@@ -344,33 +315,29 @@ function buildSetLookupPreview(ctx: RuleContext): OptimizationEditPreview | unde
 
   const { lines, eol } = getLinesAndEol(sourceText);
   const targetLine = lines[finding.range.start.line - 1] ?? '';
-  const inMatch = /\b([A-Za-z_][A-Za-z0-9_]*)\s+(not\s+in|in)\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(
-    targetLine
-  );
-  const methodMatch = /\b([A-Za-z_][A-Za-z0-9_]*)\.(index|count|remove)\s*\(/.exec(targetLine);
-  const loopStart = findEnclosingLoopStartLine(lines, finding.range.start.line);
-  if (methodMatch && !inMatch) {
+  const targetMasked = maskPythonStringsAndComments(targetLine).codeOnly;
+
+  // Low-confidence checks (unknown container type) stay guidance-only to avoid breaking custom __contains__ or unhashable elements
+  if (finding.staticMetrics?.confidence === 'low') {
     const lineSlice = getLineSlice(sourceText, finding.range.start.line, finding.range.end.line);
-    if (lineSlice) {
-      const targetVar = methodMatch[1];
-      const methodName = methodMatch[2];
-      const hint =
-        methodName === 'count'
-          ? `Pre-build ${targetVar}_counts = collections.Counter(${targetVar}) before the loop`
-          : methodName === 'index'
-            ? `Pre-index ${targetVar}_index = {v: i for i, v in enumerate(${targetVar})} before the loop (for first occurrence, iterate reversed or use setdefault)`
-            : `Consider building a set/dict of kept elements instead of repeated ${targetVar}.remove(...) inside the loop`;
-      return makeEditPreview(
-        ctx,
-        lineSlice.range,
-        lineSlice.snippet,
-        `${lineSlice.indent}# ${hint}${eol}${lineSlice.snippet}`,
-        false
-      );
+    if (!lineSlice) {
+      return fallback;
     }
+    return makeEditPreview(
+      ctx,
+      lineSlice.range,
+      lineSlice.snippet,
+      `${lineSlice.indent}# CostLens Guidance: Verify container is a set/dict or pre-convert with set(...) before loop if hashable${eol}${lineSlice.snippet}`,
+      false
+    );
   }
 
-  if (!inMatch || !loopStart) {
+  const inMatch = /\b([A-Za-z_][A-Za-z0-9_]*)\s+(not\s+in|in)\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(
+    targetMasked
+  );
+  const loopBlock = findEnclosingLoopBlock(sourceText, finding.range.start.line);
+
+  if (!inMatch || !loopBlock) {
     const lineSlice = getLineSlice(sourceText, finding.range.start.line, finding.range.end.line);
     if (!lineSlice) {
       return fallback;
@@ -380,35 +347,101 @@ function buildSetLookupPreview(ctx: RuleContext): OptimizationEditPreview | unde
       ctx,
       lineSlice.range,
       lineSlice.snippet,
-      `${lineSlice.indent}# Pre-build ${container}_set = set(${container}) before the loop${eol}${lineSlice.snippet}`,
+      `${lineSlice.indent}# CostLens Guidance: Pre-build ${container}_set = set(${container}) before the loop${eol}${lineSlice.snippet}`,
       false
     );
   }
 
-  const loopEnd = findBlockEndLine(lines, loopStart);
-  const loopSlice = getLineSlice(sourceText, loopStart, loopEnd);
+  const containerName = inMatch[3];
+  const afterMatch = targetMasked.slice((inMatch.index ?? 0) + inMatch[0].length).trimStart();
+  if (afterMatch.startsWith('[') || afterMatch.startsWith('.') || afterMatch.startsWith('(')) {
+    const lineSlice = getLineSlice(sourceText, finding.range.start.line, finding.range.end.line);
+    if (lineSlice) {
+      return makeEditPreview(
+        ctx,
+        lineSlice.range,
+        lineSlice.snippet,
+        `${lineSlice.indent}# CostLens Guidance: Pre-index ${containerName} element lookup into a set before the loop${eol}${lineSlice.snippet}`,
+        false
+      );
+    }
+  }
+
+  const loopSlice = getLineSlice(sourceText, loopBlock.startLine, loopBlock.endLine);
   if (!loopSlice) {
     return fallback;
   }
 
-  const containerName = inMatch[3];
+  const maskedLoop = maskPythonStringsAndComments(loopSlice.snippet).codeOnly;
+  const mutatedInLoop = collectAssignedOrMutatedVars(maskedLoop);
+  if (loopBlock.hasElseClause || mutatedInLoop.has(containerName)) {
+    return makeEditPreview(
+      ctx,
+      loopSlice.range,
+      loopSlice.snippet,
+      `${loopSlice.indent}# CostLens Guidance: '${containerName}' may be mutated inside the loop or loop has an else clause; review before pre-building set(${containerName})${eol}${loopSlice.snippet}`,
+      false
+    );
+  }
+
   const setName = `${containerName}_set`;
-  const loopLines = loopSlice.snippet.split(/\r?\n/);
-  // Keep `for` / `async for` headers intact so iteration order/duplicates are preserved; rewrite only lookup expressions
-  const updatedLines = loopLines.map((line, idx) =>
-    idx === 0 || /^\s*(?:async\s+)?for\b/.test(line)
-      ? line
-      : line.replace(
-          new RegExp(`\\b(not\\s+in|in)\\s+${containerName}\\b`, 'g'),
-          `$1 ${setName}`
-        )
+  const { rewritten, replacements } = rewriteMembershipInCodeOnly(
+    loopSlice.snippet,
+    containerName,
+    setName,
+    eol
   );
-  const updatedBody = updatedLines.join(eol);
+  if (replacements === 0) {
+    return makeEditPreview(
+      ctx,
+      loopSlice.range,
+      loopSlice.snippet,
+      `${loopSlice.indent}# CostLens Guidance: Pre-build ${setName} = set(${containerName}) before the loop${eol}${loopSlice.snippet}`,
+      false
+    );
+  }
+
   return makeEditPreview(
     ctx,
     loopSlice.range,
     loopSlice.snippet,
-    `${loopSlice.indent}${setName} = set(${containerName})${eol}${updatedBody}`,
+    `${loopSlice.indent}${setName} = set(${containerName})${eol}${rewritten}`,
+    true
+  );
+}
+
+function buildLinearMethodGuidancePreview(ctx: RuleContext): OptimizationEditPreview | undefined {
+  const { finding, sourceText } = ctx;
+  if (!sourceText) {
+    return makeEditPreview(
+      ctx,
+      finding.range,
+      'idx = items.index(x)',
+      '# CostLens Guidance: Pre-index items into a dict/Counter before the loop\nidx = items.index(x)',
+      false
+    );
+  }
+  const { lines, eol } = getLinesAndEol(sourceText);
+  const targetLine = lines[finding.range.start.line - 1] ?? '';
+  const targetMasked = maskPythonStringsAndComments(targetLine).codeOnly;
+  const methodMatch = /\b([A-Za-z_][A-Za-z0-9_]*)\.(index|count|remove)\s*\(/.exec(targetMasked);
+  const lineSlice = getLineSlice(sourceText, finding.range.start.line, finding.range.end.line);
+  if (!lineSlice) {
+    return undefined;
+  }
+  const targetVar = methodMatch?.[1] ?? 'container';
+  const methodName = methodMatch?.[2] ?? 'index';
+  const hint =
+    methodName === 'count'
+      ? `Pre-build ${targetVar}_counts = collections.Counter(${targetVar}) before the loop`
+      : methodName === 'index'
+        ? `Pre-index ${targetVar}_index = {v: i for i, v in enumerate(${targetVar})} before the loop (iterate reversed or use setdefault for first occurrence)`
+        : `Build a set/dict of retained elements instead of repeated ${targetVar}.remove(...) inside the loop`;
+  return makeEditPreview(
+    ctx,
+    lineSlice.range,
+    lineSlice.snippet,
+    `${lineSlice.indent}# CostLens Guidance: ${hint}${eol}${lineSlice.snippet}`,
     false
   );
 }
@@ -457,22 +490,42 @@ function buildStringJoinPreview(ctx: RuleContext): OptimizationEditPreview | und
 
   const { lines, eol } = getLinesAndEol(sourceText);
   const targetLine = lines[finding.range.start.line - 1] ?? '';
-  const augMatch = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+=\s*(.+)$/.exec(targetLine);
-  const loopStart = findEnclosingLoopStartLine(lines, finding.range.start.line);
-  if (!augMatch || !loopStart) {
+  const targetMasked = maskPythonStringsAndComments(targetLine).codeOnly;
+  const augMatch = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\+=\s*(.+)$/.exec(targetMasked);
+  const loopBlock = findEnclosingLoopBlock(sourceText, finding.range.start.line);
+  if (!augMatch || !loopBlock) {
     return fallback;
   }
 
   const varName = augMatch[1];
-  const loopEnd = findBlockEndLine(lines, loopStart);
-  let blockStart = loopStart;
-  const prevLine = lines[loopStart - 2] ?? '';
-  const hasEmptyInit = new RegExp(`^\\s*${varName}\\s*=\\s*(['"])\\1\\s*$`).test(prevLine);
-  if (hasEmptyInit) {
-    blockStart = loopStart - 1;
+  const rawLoopSlice = getLineSlice(sourceText, loopBlock.startLine, loopBlock.endLine);
+  if (!rawLoopSlice) {
+    return fallback;
   }
 
-  const slice = getLineSlice(sourceText, blockStart, loopEnd);
+  const joinSafety = isStringVarSafeForJoin(
+    rawLoopSlice.snippet,
+    varName,
+    loopBlock.hasElseClause
+  );
+  if (!joinSafety.safe) {
+    return makeEditPreview(
+      ctx,
+      rawLoopSlice.range,
+      rawLoopSlice.snippet,
+      `${rawLoopSlice.indent}# CostLens Guidance: ${joinSafety.reason ?? 'Manual refactor needed for "".join(...)'}${eol}${rawLoopSlice.snippet}`,
+      false
+    );
+  }
+
+  let blockStart = loopBlock.startLine;
+  const prevLine = lines[loopBlock.startLine - 2] ?? '';
+  const hasEmptyInit = new RegExp(`^\\s*${varName}\\s*=\\s*(['"])\\1\\s*$`).test(prevLine);
+  if (hasEmptyInit) {
+    blockStart = loopBlock.startLine - 1;
+  }
+
+  const slice = getLineSlice(sourceText, blockStart, loopBlock.endLine);
   if (!slice) {
     return fallback;
   }
@@ -495,7 +548,7 @@ function buildStringJoinPreview(ctx: RuleContext): OptimizationEditPreview | und
 
   const prefix = hasEmptyInit ? '' : `${slice.indent}${partsVar} = [${varName}]${eol}`;
   const suggested = `${prefix}${replacedLines.join(eol)}${eol}${slice.indent}${varName} = "".join(${partsVar})`;
-  return makeEditPreview(ctx, slice.range, slice.snippet, suggested, false);
+  return makeEditPreview(ctx, slice.range, slice.snippet, suggested, true);
 }
 
 function buildLoopHoistPreview(ctx: RuleContext): OptimizationEditPreview | undefined {
@@ -511,46 +564,77 @@ function buildLoopHoistPreview(ctx: RuleContext): OptimizationEditPreview | unde
     return fallback;
   }
 
-  const { lines, eol } = getLinesAndEol(sourceText);
-  const loopStart = findEnclosingLoopStartLine(lines, finding.range.start.line);
-  if (!loopStart) {
-    return fallback;
+  const { eol } = getLinesAndEol(sourceText);
+  const loopBlock = findEnclosingLoopBlock(sourceText, finding.range.start.line);
+  if (!loopBlock) {
+    const lineSlice = getLineSlice(sourceText, finding.range.start.line, finding.range.end.line);
+    return lineSlice
+      ? makeEditPreview(
+          ctx,
+          lineSlice.range,
+          lineSlice.snippet,
+          `${lineSlice.indent}# CostLens Guidance: Hoist invariant expression outside loop${eol}${lineSlice.snippet}`,
+          false
+        )
+      : fallback;
   }
-  const loopEnd = findBlockEndLine(lines, loopStart);
-  const loopSlice = getLineSlice(sourceText, loopStart, loopEnd);
+  const loopSlice = getLineSlice(sourceText, loopBlock.startLine, loopBlock.endLine);
   if (!loopSlice) {
     return fallback;
   }
 
   const callSlice = getLineSlice(sourceText, finding.range.start.line, finding.range.end.line);
   const callLine = callSlice?.snippet.trim() ?? '';
-  let expr = 'invariant_expr';
   const compiledExpr = extractBalancedCall(callLine, /\bre\.compile\s*\(/);
   const sortedExpr = extractBalancedCall(callLine, /\bsorted\s*\(/);
   const aggExpr = extractBalancedCall(
     callLine,
     /\b(?:sum|min|max|any|all|set|frozenset)\s*\(/
   );
-  if (compiledExpr) {
-    expr = compiledExpr;
-  } else if (sortedExpr) {
-    expr = sortedExpr;
-  } else if (aggExpr) {
-    expr = aggExpr;
+  const expr = compiledExpr ?? sortedExpr ?? aggExpr;
+  if (!expr) {
+    return makeEditPreview(
+      ctx,
+      loopSlice.range,
+      loopSlice.snippet,
+      `${loopSlice.indent}# CostLens Guidance: Verify expression is loop-invariant before hoisting above loop${eol}${loopSlice.snippet}`,
+      false
+    );
+  }
+
+  const hoistSafety = analyzeLoopHoistSafety(
+    loopSlice.snippet,
+    expr,
+    loopBlock.hasElseClause
+  );
+  if (!hoistSafety.safe) {
+    return makeEditPreview(
+      ctx,
+      loopSlice.range,
+      loopSlice.snippet,
+      `${loopSlice.indent}# CostLens Guidance: Not safe to auto-hoist (${hoistSafety.reason})${eol}${loopSlice.snippet}`,
+      false
+    );
   }
 
   const hoistedVar = expr.startsWith('re.compile') ? '_compiled_pattern' : '_hoisted_value';
-  const replacedLoop =
-    expr !== 'invariant_expr'
-      ? loopSlice.snippet.split(expr).join(hoistedVar)
-      : loopSlice.snippet;
+  const replacedLoop = replaceExpressionInCodeOnly(loopSlice.snippet, expr, hoistedVar);
+  if (replacedLoop === loopSlice.snippet) {
+    return makeEditPreview(
+      ctx,
+      loopSlice.range,
+      loopSlice.snippet,
+      `${loopSlice.indent}# CostLens Guidance: Hoist \`${expr}\` above loop if invariant${eol}${loopSlice.snippet}`,
+      false
+    );
+  }
 
   return makeEditPreview(
     ctx,
     loopSlice.range,
     loopSlice.snippet,
     `${loopSlice.indent}${hoistedVar} = ${expr}${eol}${replacedLoop}`,
-    false
+    true
   );
 }
 
@@ -570,20 +654,28 @@ function buildBuiltinSortPreview(ctx: RuleContext): OptimizationEditPreview | un
   if (!slice) {
     return fallback;
   }
-  const arrMatch = /\b([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*[A-Za-z_][A-Za-z0-9_]*\s*\]/.exec(
-    slice.snippet
-  );
-  const arrName = arrMatch?.[1] ?? 'arr';
-  const isDescending = new RegExp(
-    `\\b${arrName}\\s*\\[[^\\]]+\\]\\s*<\\s*${arrName}\\s*\\[[^\\]]+\\]`
-  ).test(slice.snippet);
-  const sortCall = isDescending ? `${arrName}.sort(reverse=True)` : `${arrName}.sort()`;
+
+  const { eol } = getLinesAndEol(sourceText);
+  const sortSafety = analyzeSwapSortSafety(slice.snippet);
+  if (!sortSafety.safe || !sortSafety.arrayName) {
+    return makeEditPreview(
+      ctx,
+      slice.range,
+      slice.snippet,
+      `${slice.indent}# CostLens Guidance: ${sortSafety.reason ?? 'Review swap-sort semantics before replacing with .sort()'}${eol}${slice.snippet}`,
+      false
+    );
+  }
+
+  const sortCall = sortSafety.descending
+    ? `${sortSafety.arrayName}.sort(reverse=True)`
+    : `${sortSafety.arrayName}.sort()`;
   return makeEditPreview(
     ctx,
     slice.range,
     slice.snippet,
     `${slice.indent}${sortCall}`,
-    false
+    true
   );
 }
 
@@ -632,6 +724,7 @@ function makeSuggestion(
     ruleId: string;
     title: string;
     category: OptimizationCategory;
+    transformationKind: OptimizationTransformationKind;
     rationale: string;
     expectedComplexityDelta?: string;
     assumptions: string[];
@@ -645,11 +738,20 @@ function makeSuggestion(
       ? 'Backed by profiler-confirmed runtime data'
       : 'Backed by static analysis estimate only';
 
+  // Ensure classification matches the actual generated editPreview (comment-only fallbacks are always guidance-only)
+  const isGuidancePreview =
+    !spec.editPreview ||
+    isCommentOnlyPreview(spec.editPreview.originalSnippet, spec.editPreview.suggestedSnippet);
+  const transformationKind: OptimizationTransformationKind = isGuidancePreview
+    ? 'guidance-only'
+    : spec.transformationKind;
+
   return {
     ruleId: spec.ruleId,
     title: spec.title,
     strategyTitle: spec.title,
     category: spec.category,
+    transformationKind,
     rationale: spec.rationale,
     explanation: `${spec.rationale} (${evidenceLabel}).`,
     expectedComplexityDelta: spec.expectedComplexityDelta,
@@ -678,6 +780,7 @@ const OPTIMIZATION_RULES: readonly OptimizationRule[] = [
         ruleId: 'py-opt-genexpr-aggregate',
         title: 'Convert list comprehension inside aggregate to generator expression',
         category: 'memory',
+        transformationKind: 'code-transformation',
         rationale:
           'Streaming elements lazily into sum/any/all/min/max avoids allocating an O(n) intermediate list.',
         expectedComplexityDelta: 'Space: O(n) -> O(1) auxiliary',
@@ -703,6 +806,7 @@ const OPTIMIZATION_RULES: readonly OptimizationRule[] = [
         ruleId: 'py-opt-unmemoized-recursion',
         title: 'Memoize overlapping recursive subproblems with @functools.lru_cache',
         category: 'algorithmic',
+        transformationKind: 'code-transformation',
         rationale:
           'Caching recursive return values eliminates exponential re-evaluation of identical subproblems.',
         expectedComplexityDelta: 'Time: O(2^n) -> O(n) for overlapping subproblems',
@@ -723,16 +827,40 @@ const OPTIMIZATION_RULES: readonly OptimizationRule[] = [
       }),
   },
   {
+    ruleId: 'py-opt-linear-container-method',
+    languages: ['python'],
+    matches: (f) =>
+      f.category === 'inefficient-lookup' && f.title.includes('Linear container method'),
+    build: (ctx) =>
+      makeSuggestion(ctx, {
+        ruleId: 'py-opt-linear-container-method',
+        title: 'Pre-index sequence elements into a dict/Counter before loop',
+        category: 'data-structure',
+        transformationKind: 'guidance-only',
+        rationale:
+          'Sequence methods `.index()`, `.count()`, and `.remove()` perform O(n) linear scans per iteration.',
+        expectedComplexityDelta: 'Per lookup: O(n) -> O(1) average with pre-built dict/Counter',
+        assumptions: ['Sequence elements are hashable and container is not mutated across lookups.'],
+        behaviorPreservationNotes: [
+          'Pre-indexing `.count()` with `collections.Counter` or `.index()` with first-occurrence dict preserves return values.',
+        ],
+        edgeCaseWarnings: [
+          'Fails with TypeError if elements are unhashable; `.index()` requires preserving first-seen indices for duplicate values.',
+        ],
+        editPreview: buildLinearMethodGuidancePreview(ctx),
+      }),
+  },
+  {
     ruleId: 'py-opt-set-lookup',
     languages: ['python'],
     matches: (f) =>
-      f.category === 'inefficient-lookup' &&
-      (f.title.includes('membership') || f.title.includes('Linear container method')),
+      f.category === 'inefficient-lookup' && f.title.includes('membership'),
     build: (ctx) =>
       makeSuggestion(ctx, {
         ruleId: 'py-opt-set-lookup',
         title: 'Pre-index lookup collection into a set/dict before loop',
         category: 'data-structure',
+        transformationKind: 'code-transformation',
         rationale:
           'Replacing repeated O(n) linear scans inside a loop with O(1) average hash-table lookups reduces quadratic total lookup cost.',
         expectedComplexityDelta: 'Lookup: O(n) -> O(1) average; Total: O(m * n) -> O(m + n)',
@@ -761,6 +889,7 @@ const OPTIMIZATION_RULES: readonly OptimizationRule[] = [
         ruleId: 'py-opt-deque-queue',
         title: 'Replace front-of-list .insert(0)/.pop(0) with collections.deque',
         category: 'data-structure',
+        transformationKind: 'guidance-only',
         rationale:
           'Python list operations at index 0 shift O(n) elements; deque provides O(1) appendleft/popleft.',
         expectedComplexityDelta: 'Per operation: O(n) -> O(1); Loop: O(n^2) -> O(n)',
@@ -789,6 +918,7 @@ const OPTIMIZATION_RULES: readonly OptimizationRule[] = [
         ruleId: 'py-opt-string-join',
         title: 'Accumulate string fragments in a list and join once with "".join(...)',
         category: 'memory',
+        transformationKind: 'code-transformation',
         rationale:
           'Strings are immutable; accumulating parts in a list and joining once avoids repeated reallocation and copying.',
         expectedComplexityDelta: 'Worst-case copying: O(n^2) -> O(n)',
@@ -812,6 +942,7 @@ const OPTIMIZATION_RULES: readonly OptimizationRule[] = [
         ruleId: 'py-opt-repeated-call-cache',
         title: 'Reuse result of repeated identical function call in a local variable',
         category: 'algorithmic',
+        transformationKind: 'guidance-only',
         rationale:
           'Calling the same pure function multiple times with an unchanged argument repeats work unnecessarily.',
         expectedComplexityDelta: 'Eliminates redundant repeated calls within the function',
@@ -846,6 +977,7 @@ const OPTIMIZATION_RULES: readonly OptimizationRule[] = [
         ruleId: 'py-opt-loop-hoist',
         title: 'Hoist loop-invariant computation outside the loop',
         category: 'loop-hoisting',
+        transformationKind: 'code-transformation',
         rationale:
           'Computing invariant expressions (regex compilation, sorting, or pure aggregates) once before the loop avoids O(k) redundant work.',
         expectedComplexityDelta: 'Eliminates repeated O(m) / O(m log m) work per iteration',
@@ -873,6 +1005,7 @@ const OPTIMIZATION_RULES: readonly OptimizationRule[] = [
         ruleId: 'py-opt-builtin-sort',
         title: "Replace manual quadratic swap sort with Python's built-in Timsort (.sort() / sorted())",
         category: 'algorithmic',
+        transformationKind: 'code-transformation',
         rationale:
           "Python's C-implemented Timsort runs in O(n log n) worst-case time and adapts to partially sorted runs.",
         expectedComplexityDelta: 'Time: O(n^2) -> O(n log n)',
@@ -897,6 +1030,7 @@ const OPTIMIZATION_RULES: readonly OptimizationRule[] = [
         ruleId: 'py-opt-deepcopy-avoidance',
         title: 'Avoid copy.deepcopy() inside loop; use shallow copy or immutable structures',
         category: 'memory',
+        transformationKind: 'guidance-only',
         rationale:
           'Deep-copying recursively duplicates entire object graphs every iteration; copying only mutated top-level containers cuts allocation overhead.',
         expectedComplexityDelta: 'Per iteration: O(graph_size) -> O(1) / O(k) for shallow copy',
@@ -922,6 +1056,7 @@ const OPTIMIZATION_RULES: readonly OptimizationRule[] = [
         ruleId: 'py-opt-nested-loop-index',
         title: 'Index inner collection or vectorize nested loop',
         category: 'algorithmic',
+        transformationKind: 'guidance-only',
         rationale:
           'Restructuring nested scans around a hash index (`dict`/`set`), prefix sum, or vectorized operation avoids O(n^k) scaling.',
         expectedComplexityDelta: 'Potential O(n^2) -> O(n) depending on join/aggregation semantics',
@@ -948,6 +1083,7 @@ const OPTIMIZATION_RULES: readonly OptimizationRule[] = [
         ruleId: 'py-opt-divide-conquer-slicing',
         title: 'Pass `(low, high)` index bounds instead of slicing sublists recursively',
         category: 'memory',
+        transformationKind: 'guidance-only',
         rationale:
           'Passing index boundaries eliminates O(n log n) temporary slice copies across recursion levels.',
         expectedComplexityDelta: 'Slice allocations: O(n log n) -> O(1) index views',
@@ -965,6 +1101,33 @@ const OPTIMIZATION_RULES: readonly OptimizationRule[] = [
       }),
   },
   {
+    ruleId: 'py-opt-linear-recursion',
+    languages: ['python'],
+    matches: (f) =>
+      f.category === 'recursion' && f.title.includes('Linear recursion'),
+    build: (ctx) =>
+      makeSuggestion(ctx, {
+        ruleId: 'py-opt-linear-recursion',
+        title: 'Convert deep linear recursion to an iterative loop to avoid stack overhead',
+        category: 'structure',
+        transformationKind: 'guidance-only',
+        rationale:
+          'Python does not eliminate tail calls; deep linear recursion allocates O(n) stack frames and risks hitting `sys.getrecursionlimit()`.',
+        expectedComplexityDelta: 'Call stack space: O(n) -> O(1)',
+        assumptions: ['Recursive state can be carried in explicit loop accumulator variables.'],
+        behaviorPreservationNotes: [
+          'Preserves exact output when the loop updates state in the same order as recursion.',
+        ],
+        edgeCaseWarnings: [
+          'Verify base-case edge inputs (0, empty sequence, negative values) match the recursive definition.',
+        ],
+        editPreview: buildGenericBlockPreview(
+          ctx,
+          'Rewrite linear self-recursion as an explicit `while`/`for` loop if depth can exceed ~1000 frames'
+        ),
+      }),
+  },
+  {
     ruleId: 'py-opt-reduce-cyclomatic',
     languages: ['python'],
     matches: (f) => f.category === 'high-complexity',
@@ -973,6 +1136,7 @@ const OPTIMIZATION_RULES: readonly OptimizationRule[] = [
         ruleId: 'py-opt-reduce-cyclomatic',
         title: 'Simplify control flow with guard clauses, dispatch tables, or helper extraction',
         category: 'structure',
+        transformationKind: 'guidance-only',
         rationale:
           'Splitting dense branching into early returns or dict-based dispatch improves readability, branch predictability, and maintainability.',
         expectedComplexityDelta: 'Control-flow branching reduction (maintainability metric)',
@@ -1011,6 +1175,7 @@ const OPTIMIZATION_RULES: readonly OptimizationRule[] = [
           ? `Reduce high invocation count (${calls.toLocaleString()} calls) or cache pure results`
           : 'Optimize profiler-confirmed runtime hotspot (batching, caching, or I/O reduction)',
         category: ctx.finding.category === 'memory-allocation' ? 'memory' : 'algorithmic',
+        transformationKind: 'guidance-only',
         rationale: isHighCallFreq
           ? `Measured ${calls.toLocaleString()} calls at runtime; batching work or memoizing repeated inputs directly lowers total call overhead.`
           : 'Profiler confirmed significant execution time or allocation in this function without a single-loop static trigger.',
@@ -1044,6 +1209,7 @@ const OPTIMIZATION_RULES: readonly OptimizationRule[] = [
         ruleId: 'cpp-opt-const-ref-param',
         title: 'Pass read-only container/string parameter by const reference (`const T&`)',
         category: 'memory',
+        transformationKind: 'code-transformation',
         rationale:
           'Passing `std::vector`, `std::string`, or associative containers by value deep-copies heap buffers on every function invocation.',
         expectedComplexityDelta: 'Call copy overhead: O(n) -> O(1)',
@@ -1071,6 +1237,7 @@ const OPTIMIZATION_RULES: readonly OptimizationRule[] = [
         ruleId: 'cpp-opt-range-for-const-ref',
         title: 'Bind range-for element by `const auto&` instead of by value',
         category: 'memory',
+        transformationKind: 'code-transformation',
         rationale:
           'Binding non-primitive elements by value in a range-based `for` loop copies every element on every iteration.',
         expectedComplexityDelta: 'Per-iteration copy overhead: O(elem_size) -> O(1)',
@@ -1096,6 +1263,7 @@ const OPTIMIZATION_RULES: readonly OptimizationRule[] = [
         ruleId: 'cpp-opt-endl-to-newline',
         title: "Replace `std::endl` inside loop with `'\\n'` to avoid forced flushes",
         category: 'structure',
+        transformationKind: 'code-transformation',
         rationale:
           '`std::endl` inserts a newline and explicitly flushes the stream buffer on every iteration; `\'\\n\'` lets standard buffering batch writes.',
         expectedComplexityDelta: 'Syscall/flush overhead: O(n) flushes -> O(1) buffered flushes',
@@ -1119,6 +1287,7 @@ const OPTIMIZATION_RULES: readonly OptimizationRule[] = [
         ruleId: 'cpp-opt-vector-reserve',
         title: 'Pre-allocate `std::vector` capacity with `.reserve()` before loop',
         category: 'memory',
+        transformationKind: 'code-transformation',
         rationale:
           'Calling `.reserve(n)` once before repeated `push_back`/`emplace_back` eliminates geometric buffer reallocations and element moves/copies.',
         expectedComplexityDelta: 'Reallocations: O(log n) buffer growths -> 1 allocation',
@@ -1141,6 +1310,7 @@ const OPTIMIZATION_RULES: readonly OptimizationRule[] = [
         ruleId: 'cpp-opt-unordered-lookup',
         title: 'Pre-index lookup container into `std::unordered_set` before loop',
         category: 'data-structure',
+        transformationKind: 'guidance-only',
         rationale:
           'Replacing `std::find` or linear container scans inside a loop with `std::unordered_set` reduces lookup cost from O(n) to O(1) average.',
         expectedComplexityDelta: 'Lookup: O(n) -> O(1) average; Total: O(m * n) -> O(m + n)',
@@ -1165,6 +1335,7 @@ const OPTIMIZATION_RULES: readonly OptimizationRule[] = [
         ruleId: 'cpp-opt-std-sort',
         title: 'Replace manual quadratic swap sort with `std::sort`',
         category: 'algorithmic',
+        transformationKind: 'guidance-only',
         rationale:
           '`std::sort` runs in O(n log n) worst-case time (Introsort) with tight cache locality compared to O(n^2) manual swap loops.',
         expectedComplexityDelta: 'Time: O(n^2) -> O(n log n)',
@@ -1196,6 +1367,7 @@ const OPTIMIZATION_RULES: readonly OptimizationRule[] = [
         ruleId: 'cpp-opt-string-reserve',
         title: 'Pre-allocate `std::string` with `.reserve()` before loop accumulation',
         category: 'memory',
+        transformationKind: 'guidance-only',
         rationale:
           'Pre-reserving output buffer capacity prevents repeated heap reallocations during loop string concatenation.',
         expectedComplexityDelta: 'Reallocations: O(log n) growths -> 1 allocation',
@@ -1217,6 +1389,7 @@ const OPTIMIZATION_RULES: readonly OptimizationRule[] = [
         ruleId: 'cpp-opt-nested-loop',
         title: 'Reduce nested loop cost via hash indexing, sorting + two pointers, or cache blocking',
         category: 'algorithmic',
+        transformationKind: 'guidance-only',
         rationale:
           'Nested loops multiply inner work by outer iteration count and often miss cache lines on large buffers.',
         expectedComplexityDelta: 'Typical reduction: O(n^2) -> O(n) or O(n log n)',
@@ -1241,6 +1414,7 @@ const OPTIMIZATION_RULES: readonly OptimizationRule[] = [
         ruleId: 'cpp-opt-unmemoized-recursion',
         title: 'Convert overlapping branching recursion to iterative DP or memoized table',
         category: 'algorithmic',
+        transformationKind: 'guidance-only',
         rationale:
           'Branching recursion recomputes identical subproblems exponentially; bottom-up iteration or a memo table cuts time to linear/polynomial.',
         expectedComplexityDelta: 'Time: O(2^n) -> O(n)',
@@ -1262,6 +1436,7 @@ const OPTIMIZATION_RULES: readonly OptimizationRule[] = [
         ruleId: 'cpp-opt-high-cc',
         title: 'Decompose high-branching C++ function for readability and compiler inlining',
         category: 'structure',
+        transformationKind: 'guidance-only',
         rationale:
           'High cyclomatic complexity increases branch misprediction risk and inhibits compiler optimization.',
         expectedComplexityDelta: 'Control-flow maintainability improvement (not direct Big-O change)',
@@ -1285,6 +1460,7 @@ const OPTIMIZATION_RULES: readonly OptimizationRule[] = [
         ruleId: 'cpp-opt-runtime-hotspot',
         title: 'Optimize Callgrind/profiler-confirmed C++ hotspot',
         category: ctx.finding.category === 'memory-allocation' ? 'memory' : 'algorithmic',
+        transformationKind: 'guidance-only',
         rationale:
           'Runtime measurement confirmed significant instruction/time share in this function.',
         expectedComplexityDelta: 'Targeted hotspot reduction (verify with `-O2` benchmark)',
@@ -1580,40 +1756,10 @@ export function prepareOptimizationCandidate(
 }
 
 function insertImportIntoLines(lines: string[], importStmt: string): string[] {
-  const escaped = importStmt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  if (lines.some((l) => new RegExp(`^\\s*${escaped}\\b`).test(l))) {
+  const insertIdx = findPythonImportInsertLine(lines, importStmt);
+  if (insertIdx === undefined) {
     return lines;
   }
-
-  let insertIdx = 0;
-  // Skip shebang / encoding comment
-  while (insertIdx < lines.length && lines[insertIdx].startsWith('#')) {
-    insertIdx++;
-  }
-  // Skip module docstring if present at top
-  const firstTrimmed = lines[insertIdx]?.trim() ?? '';
-  if (firstTrimmed.startsWith('"""') || firstTrimmed.startsWith("'''")) {
-    const quote = firstTrimmed.slice(0, 3);
-    if (firstTrimmed.length >= 6 && firstTrimmed.endsWith(quote)) {
-      insertIdx++;
-    } else {
-      insertIdx++;
-      while (insertIdx < lines.length && !lines[insertIdx].includes(quote)) {
-        insertIdx++;
-      }
-      if (insertIdx < lines.length) {
-        insertIdx++;
-      }
-    }
-  }
-  // Keep `from __future__ import ...` at top of module
-  while (
-    insertIdx < lines.length &&
-    /^\s*from\s+__future__\s+import\b/.test(lines[insertIdx])
-  ) {
-    insertIdx++;
-  }
-
   const next = lines.slice();
   next.splice(insertIdx, 0, importStmt);
   return next;
