@@ -89,6 +89,8 @@ function toRuntimeMetrics(
     selfTimeMs: fn.selfTimeMs,
     totalTimeMs: fn.totalTimeMs,
     cpuPercent: fn.cpuPercent,
+    selfCpuPercent: fn.selfCpuPercent,
+    cumulativeCpuPercent: fn.cumulativeCpuPercent,
     peakMemoryBytes: fn.peakMemoryBytes,
     allocatedBytes: fn.allocatedBytes,
     callCount: fn.callCount,
@@ -145,6 +147,7 @@ export function correlateFindings(
 
   const byQualifiedKey = new Map<string, ProfiledFunctionSummary>();
   const byShortKey = new Map<string, ProfiledFunctionSummary>();
+  const ambiguousShortKeys = new Set<string>();
   const byFile = new Map<string, ProfiledFunctionSummary[]>();
   const profiledFiles = new Set<string>([normalizePathKey(profilingSummary.entryFile)]);
 
@@ -164,8 +167,14 @@ export function correlateFindings(
 
     if (!isModuleFrame(updated)) {
       byQualifiedKey.set(`${fileKey}:${updated.qualifiedName}`, updated);
-      if (!byShortKey.has(`${fileKey}:${updated.name}`)) {
-        byShortKey.set(`${fileKey}:${updated.name}`, updated);
+      const shortKey = `${fileKey}:${updated.name}`;
+      if (!ambiguousShortKeys.has(shortKey)) {
+        if (byShortKey.has(shortKey)) {
+          byShortKey.delete(shortKey);
+          ambiguousShortKeys.add(shortKey);
+        } else {
+          byShortKey.set(shortKey, updated);
+        }
       }
     }
 
