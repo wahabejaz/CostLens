@@ -31,6 +31,8 @@ export interface GoogleBenchmarkEntry {
   cpu_time?: number;
   time_unit?: string;
   iterations?: number;
+  error_occurred?: boolean;
+  error_message?: string;
 }
 
 export interface GoogleBenchmarkPayload {
@@ -55,6 +57,76 @@ function toMilliseconds(value: number, unit?: string): number {
     default:
       return value / 1_000_000;
   }
+}
+
+export function verifyGoogleBenchmarkCorrectness(options: {
+  originalJsonText: string;
+  optimizedJsonText: string;
+  benchmarkName?: string;
+  externalTestsPassed?: boolean;
+}): { status: CorrectnessStatus; details: string } {
+  let origPayload: GoogleBenchmarkPayload;
+  let candPayload: GoogleBenchmarkPayload;
+  try {
+    origPayload = JSON.parse(options.originalJsonText) as GoogleBenchmarkPayload;
+    candPayload = JSON.parse(options.optimizedJsonText) as GoogleBenchmarkPayload;
+  } catch (err) {
+    return {
+      status: 'failed',
+      details: `Invalid Google Benchmark JSON output: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  const filterFn = (e: GoogleBenchmarkEntry) =>
+    !options.benchmarkName || e.name.includes(options.benchmarkName);
+  const origEntries = (origPayload.benchmarks ?? []).filter(filterFn);
+  const candEntries = (candPayload.benchmarks ?? []).filter(filterFn);
+
+  if (candEntries.length === 0) {
+    return {
+      status: 'failed',
+      details: 'Candidate Google Benchmark produced 0 benchmark entries.',
+    };
+  }
+
+  const errored = candEntries.find((e) => e.error_occurred === true);
+  if (errored) {
+    return {
+      status: 'failed',
+      details: `Candidate Google Benchmark reported error_occurred on '${errored.name}': ${errored.error_message ?? 'unknown error'}`,
+    };
+  }
+
+  const candNames = new Set(candEntries.map((e) => e.name));
+  const missingFromCand = origEntries.filter((e) => !candNames.has(e.name));
+  if (missingFromCand.length > 0) {
+    return {
+      status: 'failed',
+      details: `Candidate Google Benchmark output is missing baseline benchmark(s): ${missingFromCand
+        .map((e) => e.name)
+        .slice(0, 3)
+        .join(', ')}`,
+    };
+  }
+
+  if (options.externalTestsPassed === true) {
+    return {
+      status: 'passed',
+      details: 'Project C++ tests passed and Google Benchmark target executed with no error_occurred.',
+    };
+  }
+  if (options.externalTestsPassed === false) {
+    return {
+      status: 'failed',
+      details: 'Candidate failed project C++ tests despite Google Benchmark execution.',
+    };
+  }
+
+  return {
+    status: 'inconclusive',
+    details:
+      'Google Benchmark target executed cleanly (no error_occurred), but BENCHMARK_MAIN() alone does not verify return-value equivalence; add ctest or unit assertions to confirm correctness.',
+  };
 }
 
 /**
@@ -405,6 +477,11 @@ export async function runCppOptimizationBenchmark(
         );
       }
 
+      const gbVerification = verifyGoogleBenchmarkCorrectness({
+        originalJsonText: origGb.stdout,
+        optimizedJsonText: candGb.stdout,
+      });
+
       const benchmark = parseGoogleBenchmarkJson({
         originalJsonText: origGb.stdout,
         optimizedJsonText: candGb.stdout,
@@ -413,8 +490,7 @@ export async function runCppOptimizationBenchmark(
         warmupRuns,
       });
       const opt = finding.optimization;
-      const correctnessDetails =
-        `Compiled cleanly with ${effectiveFlags.join(' ')} and executed Google Benchmark target (${runs} repetitions).`;
+      const correctnessDetails = `Compiled with ${effectiveFlags.join(' ')}. ${gbVerification.details}`;
       const entry: BenchmarkComparisonEntry = {
         findingId: finding.id,
         filePath: finding.filePath,
@@ -424,16 +500,16 @@ export async function runCppOptimizationBenchmark(
         optimizationTitle: opt.title,
         category: opt.category,
         evidenceSource: opt.evidenceSource,
-        correctnessStatus: 'passed',
+        correctnessStatus: gbVerification.status,
         correctnessDetails,
-        benchmark,
+        benchmark: gbVerification.status === 'failed' ? undefined : benchmark,
       };
       return {
         findingId: finding.id,
         candidateCode: prepared.candidateCode,
-        correctnessStatus: 'passed',
+        correctnessStatus: gbVerification.status,
         correctnessDetails,
-        benchmark,
+        benchmark: gbVerification.status === 'failed' ? undefined : benchmark,
         environment: benchmark.environment,
         entry,
         limitations: benchmark.environment.limitations,
