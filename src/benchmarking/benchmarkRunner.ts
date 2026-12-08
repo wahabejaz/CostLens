@@ -61,7 +61,7 @@ interface RawBenchmarkJson {
     optimizedStdDevMs?: number;
     originalPeakMemoryBytes?: number;
     optimizedPeakMemoryBytes?: number;
-    speedupFactor: number;
+    speedupFactor?: number | null;
     memoryDeltaBytes?: number;
     originalSamplesMs?: number[];
     optimizedSamplesMs?: number[];
@@ -179,13 +179,15 @@ export function summarizeBenchmarkEntries(
     improvedCount: entries.filter(
       (e) =>
         e.correctnessStatus === 'passed' &&
-        e.benchmark !== undefined &&
+        typeof e.benchmark?.speedupFactor === 'number' &&
+        Number.isFinite(e.benchmark.speedupFactor) &&
         e.benchmark.speedupFactor > 1.05
     ).length,
     regressedCount: entries.filter(
       (e) =>
         e.correctnessStatus === 'passed' &&
-        e.benchmark !== undefined &&
+        typeof e.benchmark?.speedupFactor === 'number' &&
+        Number.isFinite(e.benchmark.speedupFactor) &&
         e.benchmark.speedupFactor < 0.95
     ).length,
   };
@@ -464,23 +466,32 @@ export async function runPythonOptimizationBenchmark(
   const correctnessDetails =
     parsed.correctnessDetails ?? 'No correctness details reported.';
 
-  const benchmark: BenchmarkMetrics | undefined = parsed.benchmark
-    ? {
-        runs: parsed.benchmark.runs,
-        warmupRuns: parsed.benchmark.warmupRuns,
-        originalMedianMs: parsed.benchmark.originalMedianMs,
-        optimizedMedianMs: parsed.benchmark.optimizedMedianMs,
-        originalStdDevMs: parsed.benchmark.originalStdDevMs,
-        optimizedStdDevMs: parsed.benchmark.optimizedStdDevMs,
-        originalPeakMemoryBytes: parsed.benchmark.originalPeakMemoryBytes,
-        optimizedPeakMemoryBytes: parsed.benchmark.optimizedPeakMemoryBytes,
-        speedupFactor: parsed.benchmark.speedupFactor,
-        memoryDeltaBytes: parsed.benchmark.memoryDeltaBytes,
-        originalSamplesMs: parsed.benchmark.originalSamplesMs,
-        optimizedSamplesMs: parsed.benchmark.optimizedSamplesMs,
-        environment,
-      }
-    : undefined;
+  const rawSpeedup = parsed.benchmark?.speedupFactor;
+  const validSpeedup =
+    correctnessStatus === 'passed' &&
+    typeof rawSpeedup === 'number' &&
+    Number.isFinite(rawSpeedup)
+      ? rawSpeedup
+      : undefined;
+
+  const benchmark: BenchmarkMetrics | undefined =
+    parsed.benchmark && correctnessStatus !== 'failed'
+      ? {
+          runs: parsed.benchmark.runs,
+          warmupRuns: parsed.benchmark.warmupRuns,
+          originalMedianMs: parsed.benchmark.originalMedianMs,
+          optimizedMedianMs: parsed.benchmark.optimizedMedianMs,
+          originalStdDevMs: parsed.benchmark.originalStdDevMs,
+          optimizedStdDevMs: parsed.benchmark.optimizedStdDevMs,
+          originalPeakMemoryBytes: parsed.benchmark.originalPeakMemoryBytes,
+          optimizedPeakMemoryBytes: parsed.benchmark.optimizedPeakMemoryBytes,
+          speedupFactor: validSpeedup,
+          memoryDeltaBytes: parsed.benchmark.memoryDeltaBytes,
+          originalSamplesMs: parsed.benchmark.originalSamplesMs,
+          optimizedSamplesMs: parsed.benchmark.optimizedSamplesMs,
+          environment,
+        }
+      : undefined;
 
   const opt = finding.optimization;
   const entry: BenchmarkComparisonEntry = {

@@ -363,15 +363,27 @@ export function buildOptimizationComparisonReport(options: {
     if (rDiff !== 0) {
       return rDiff;
     }
-    return (b.benchmark?.speedupFactor ?? 0) - (a.benchmark?.speedupFactor ?? 0);
+    const aSpeed =
+      a.correctnessStatus === 'passed' && typeof a.benchmark?.speedupFactor === 'number'
+        ? a.benchmark.speedupFactor
+        : 0;
+    const bSpeed =
+      b.correctnessStatus === 'passed' && typeof b.benchmark?.speedupFactor === 'number'
+        ? b.benchmark.speedupFactor
+        : 0;
+    return bSpeed - aSpeed;
   });
 
   const passedWithBench = sortedComparisons.filter(
-    (c) => c.correctnessStatus === 'passed' && c.benchmark !== undefined
+    (c) =>
+      c.correctnessStatus === 'passed' &&
+      c.benchmark !== undefined &&
+      typeof c.benchmark.speedupFactor === 'number' &&
+      Number.isFinite(c.benchmark.speedupFactor)
   );
   const bestSpeedupFactor =
     passedWithBench.length > 0
-      ? Math.max(...passedWithBench.map((c) => c.benchmark!.speedupFactor))
+      ? Math.max(...passedWithBench.map((c) => c.benchmark!.speedupFactor!))
       : undefined;
 
   const memorySavings = passedWithBench

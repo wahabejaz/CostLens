@@ -564,10 +564,15 @@ export async function runOptimizeFunctionCommand(
       (finding.language === 'python' || finding.language === 'cpp')
   );
 
-  if (opt.correctnessStatus !== 'unverified' && opt.benchmark) {
+  if (opt.correctnessStatus !== 'unverified' && opt.benchmark && opt.correctnessStatus !== 'failed') {
+    const hasVerifiedSpeedup =
+      opt.correctnessStatus === 'passed' &&
+      typeof opt.benchmark.speedupFactor === 'number' &&
+      Number.isFinite(opt.benchmark.speedupFactor);
+    const speedupPart = hasVerifiedSpeedup ? ` (${opt.benchmark.speedupFactor!.toFixed(2)}x)` : '';
     confirmMessage +=
       ` | Correctness: ${opt.correctnessStatus.toUpperCase()} | Measured: ` +
-      `${opt.benchmark.originalMedianMs.toFixed(2)} ms → ${opt.benchmark.optimizedMedianMs.toFixed(2)} ms (${opt.benchmark.speedupFactor.toFixed(2)}x)`;
+      `${opt.benchmark.originalMedianMs.toFixed(2)} ms → ${opt.benchmark.optimizedMedianMs.toFixed(2)} ms${speedupPart}`;
   }
 
   if (guidanceOnly) {

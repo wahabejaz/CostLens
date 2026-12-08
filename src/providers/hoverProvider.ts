@@ -146,14 +146,19 @@ export class CostLensHoverProvider implements vscode.HoverProvider {
             }\n`
           );
         }
-        if (opt.benchmark) {
+        if (opt.benchmark && opt.correctnessStatus !== 'failed') {
           const b = opt.benchmark;
+          const hasVerifiedSpeedup =
+            opt.correctnessStatus === 'passed' &&
+            typeof b.speedupFactor === 'number' &&
+            Number.isFinite(b.speedupFactor);
+          const speedupText = hasVerifiedSpeedup ? `**${b.speedupFactor!.toFixed(2)}x**, ` : '';
           const memDelta =
             b.memoryDeltaBytes !== undefined
               ? ` | **Memory Delta:** ${b.memoryDeltaBytes >= 0 ? '+' : ''}${(b.memoryDeltaBytes / 1024).toFixed(1)} KiB`
               : '';
           md.appendMarkdown(
-            `- **Controlled Benchmark (Report C):** ${b.originalMedianMs.toFixed(2)} ms → ${b.optimizedMedianMs.toFixed(2)} ms (**${b.speedupFactor.toFixed(2)}x**, ${b.runs} runs + ${b.warmupRuns} warmup)${memDelta}\n`
+            `- **Controlled Benchmark (Report C):** ${b.originalMedianMs.toFixed(2)} ms → ${b.optimizedMedianMs.toFixed(2)} ms (${speedupText}${b.runs} runs + ${b.warmupRuns} warmup)${memDelta}\n`
           );
         }
         if (opt.editPreview) {

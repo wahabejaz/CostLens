@@ -18,10 +18,14 @@ function buildOptimizeLens(range: vscode.Range, fnFindings: readonly CostFinding
     opt.transformationKind === 'guidance-only' ? 'Review Guidance' : 'Optimize This Function';
   const caveat = opt.edgeCaseWarnings[0] ? ` | Caveat: ${opt.edgeCaseWarnings[0]}` : '';
   const extraCount = ranked.length > 1 ? ` (+${ranked.length - 1} more)` : '';
+  const hasVerifiedSpeedup =
+    opt.correctnessStatus === 'passed' &&
+    typeof opt.benchmark?.speedupFactor === 'number' &&
+    Number.isFinite(opt.benchmark.speedupFactor);
   const benchTag =
     opt.correctnessStatus !== 'unverified'
-      ? opt.benchmark
-        ? ` | ${opt.correctnessStatus.toUpperCase()} ${opt.benchmark.speedupFactor.toFixed(2)}x`
+      ? hasVerifiedSpeedup
+        ? ` | ${opt.correctnessStatus.toUpperCase()} ${opt.benchmark!.speedupFactor!.toFixed(2)}x`
         : ` | ${opt.correctnessStatus.toUpperCase()}`
       : '';
   return new vscode.CodeLens(range, {

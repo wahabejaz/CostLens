@@ -226,13 +226,15 @@ export class WorkspaceStateStore extends EventEmitter {
     const improvedCount = entries.filter(
       (e) =>
         e.correctnessStatus === 'passed' &&
-        e.benchmark !== undefined &&
+        typeof e.benchmark?.speedupFactor === 'number' &&
+        Number.isFinite(e.benchmark.speedupFactor) &&
         e.benchmark.speedupFactor > 1.05
     ).length;
     const regressedCount = entries.filter(
       (e) =>
         e.correctnessStatus === 'passed' &&
-        e.benchmark !== undefined &&
+        typeof e.benchmark?.speedupFactor === 'number' &&
+        Number.isFinite(e.benchmark.speedupFactor) &&
         e.benchmark.speedupFactor < 0.95
     ).length;
 
