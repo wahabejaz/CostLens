@@ -8,9 +8,14 @@ import {
 import {
   parseGoogleBenchmarkJson,
   runCppOptimizationBenchmark,
+  runExternalCppVerification,
   verifyGoogleBenchmarkCorrectness,
 } from '../../src/benchmarking/cppBenchmarkRunner';
-import { detectCppToolchain, detectPythonToolchain } from '../../src/integrations/toolManager';
+import {
+  detectCppToolchain,
+  detectPythonToolchain,
+  discoverGoogleBenchmarkInstall,
+} from '../../src/integrations/toolManager';
 import { mergeStaticAnalyses, normalizeCppStaticAnalysis } from '../../src/core/costModel';
 import { correlateFindings } from '../../src/core/correlation';
 import { CostFinding, ProjectScanSummary } from '../../src/core/findings';
@@ -22,6 +27,8 @@ import {
   buildCppCompileArgs,
   parseCompileCommandsJson,
   resolveCompanionCppSources,
+  resolveMsvcEnv,
+  stageCppWorkspaceCopy,
   translateFlagForMsvc,
 } from '../../src/integrations/cpp/cppBuildHelper';
 import { parseCallgrindOutput, runCppRuntimeProfiler } from '../../src/integrations/cpp/cppRuntimeProfiler';
@@ -676,6 +683,55 @@ describe('Phase 6 — C++ Integration (Static Analysis, Callgrind, Optimizations
       assert.ok(msvcArgs.includes('/DFOO=1'));
       assert.ok(msvcArgs.some((a) => a.startsWith('/Fd') && a.endsWith('costlens.pdb')));
 
+      // Windows Google Benchmark discovery & MSVC /LIBPATH: + .lib linking
+      const winGbPrefix = path.join(tmpRoot, 'vcpkg_installed', 'x64-windows');
+      const winGbHeader = path.join(winGbPrefix, 'include', 'benchmark', 'benchmark.h');
+      const winGbLibDir = path.join(winGbPrefix, 'lib');
+      await fs.promises.mkdir(path.dirname(winGbHeader), { recursive: true });
+      await fs.promises.mkdir(winGbLibDir, { recursive: true });
+      await fs.promises.writeFile(winGbHeader, '// mock benchmark.h', 'utf8');
+
+      const gbFound = discoverGoogleBenchmarkInstall({
+        rootPath: tmpRoot,
+        platform: 'win32',
+        env: {},
+      });
+      assert.strictEqual(gbFound.found, true);
+      assert.ok(gbFound.includeDirs.some((d) => d.endsWith('include')));
+      assert.ok(gbFound.libraryDirs.some((d) => d.endsWith('lib')));
+      assert.deepStrictEqual(gbFound.libraries, ['benchmark', 'shlwapi']);
+
+      const msvcGbArgs = buildCppCompileArgs({
+        compiler: { kind: 'cl', command: 'cl.exe', displayPath: 'cl.exe', version: '19.44' },
+        compileFlags: ['-O2', '-std=c++17'],
+        sources: [mainCpp],
+        includeDirs: [tmpRoot, ...gbFound.includeDirs],
+        outputExe: path.join(tmpRoot, 'gb.exe'),
+        objDir: path.join(tmpRoot, 'obj'),
+        extraFlags: ['-lbenchmark', '-lpthread'],
+        libraryDirs: gbFound.libraryDirs,
+        libraries: gbFound.libraries,
+      });
+      assert.ok(!msvcGbArgs.includes('-lbenchmark'));
+      assert.ok(!msvcGbArgs.includes('-lpthread'));
+      assert.ok(msvcGbArgs.includes('/link'));
+      assert.ok(msvcGbArgs.some((a) => a.startsWith('/LIBPATH:')));
+      assert.ok(msvcGbArgs.includes('benchmark.lib'));
+      assert.ok(msvcGbArgs.includes('shlwapi.lib'));
+
+      const gppGbArgs = buildCppCompileArgs({
+        compiler: { kind: 'g++', command: 'g++', displayPath: 'g++', version: '13.2' },
+        compileFlags: ['-O2', '-std=c++17'],
+        sources: [mainCpp],
+        includeDirs: [tmpRoot, ...gbFound.includeDirs],
+        outputExe: path.join(tmpRoot, 'gb'),
+        libraryDirs: gbFound.libraryDirs,
+        libraries: ['benchmark', 'pthread'],
+      });
+      assert.ok(gppGbArgs.some((a) => a.startsWith('-L')));
+      assert.ok(gppGbArgs.includes('-lbenchmark'));
+      assert.ok(gppGbArgs.includes('-lpthread'));
+
       // Companion discovery skips `test/` dir, `auto main() -> int`, `BENCHMARK_MAIN()`,
       // while keeping files whose only `main` mention is in a comment
       await fs.promises.mkdir(path.join(tmpRoot, 'tests'), { recursive: true });
@@ -700,7 +756,74 @@ describe('Phase 6 — C++ Integration (Static Analysis, Callgrind, Optimizations
       assert.ok(!discovered.some((p) => p.endsWith('other_main.cpp')));
       assert.ok(!discovered.some((p) => p.endsWith('test_unit.cpp')));
 
-      // Mixed Python + C++ batch benchmarking verification
+      // Mixed Python + C++ batch benchmarking verification & C++ standalone test runner wiring
+      await fs.promises.writeFile(
+        path.join(tmpRoot, 'tests', 'test_ops.cpp'),
+        [
+          '#include <cassert>',
+          '#include <vector>',
+          '#include "ops.h"',
+          'int companion_mul(int a, int b);',
+          'int main() {',
+          '    assert(sum_header_items({1, 2, 3}) == 6);',
+          '    assert(companion_mul(3, 4) == 12);',
+          '    return 0;',
+          '}',
+          '',
+        ].join('\n'),
+        'utf8'
+      );
+      if (tc.compiler) {
+        const stageDir = path.join(tmpRoot, '_ext_stage');
+        const extTmp = path.join(tmpRoot, '_ext_tmp');
+        await fs.promises.mkdir(stageDir, { recursive: true });
+        await fs.promises.mkdir(extTmp, { recursive: true });
+        const stagedPass = await stageCppWorkspaceCopy(
+          tmpRoot,
+          stageDir,
+          headerFile,
+          headerCode.replace('std::endl', "'\\n'")
+        );
+        const extPass = await runExternalCppVerification({
+          rootPath: tmpRoot,
+          candStageDir: stageDir,
+          targetSafe: headerFile,
+          stagedTarget: stagedPass.stagedTarget,
+          compiler: tc.compiler,
+          compilerEnv: tc.compiler.kind === 'cl' ? resolveMsvcEnv(tc.compiler.command) : undefined,
+          compileFlags: ['-O2', '-std=c++17'],
+          companionSources: [helperCpp],
+          toStagedPath: stagedPass.toStagedPath,
+          tmpDir: extTmp,
+          testFile: path.join(tmpRoot, 'tests', 'test_ops.cpp'),
+          timeoutMs: 20000,
+        });
+        assert.strictEqual(extPass.externalTestsPassed, true);
+
+        const stageFailDir = path.join(tmpRoot, '_ext_stage_fail');
+        await fs.promises.mkdir(stageFailDir, { recursive: true });
+        const stagedFail = await stageCppWorkspaceCopy(
+          tmpRoot,
+          stageFailDir,
+          headerFile,
+          headerCode.replace('long long s = 0;', 'long long s = 100;')
+        );
+        const extFail = await runExternalCppVerification({
+          rootPath: tmpRoot,
+          candStageDir: stageFailDir,
+          targetSafe: headerFile,
+          stagedTarget: stagedFail.stagedTarget,
+          compiler: tc.compiler,
+          compilerEnv: tc.compiler.kind === 'cl' ? resolveMsvcEnv(tc.compiler.command) : undefined,
+          compileFlags: ['-O2', '-std=c++17'],
+          companionSources: [helperCpp],
+          toStagedPath: stagedFail.toStagedPath,
+          tmpDir: extTmp,
+          testFile: path.join(tmpRoot, 'tests', 'test_ops.cpp'),
+          timeoutMs: 20000,
+        });
+        assert.strictEqual(extFail.externalTestsPassed, false);
+      }
       const pyScript = path.join(tmpRoot, 'py_work.py');
       await fs.promises.writeFile(
         pyScript,

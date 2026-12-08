@@ -295,6 +295,11 @@
           "default": "",
           "description": "Optional path to clang-tidy for C++ performance diagnostics."
         },
+        "costlens.googleBenchmarkPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional install prefix path for Google Benchmark (containing include/benchmark/benchmark.h and lib/)."
+        },
         "costlens.cppCompileFlags": {
           "type": "array",
           "items": {

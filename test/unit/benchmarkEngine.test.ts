@@ -16,6 +16,7 @@ import { generateOptimizationSuggestions } from '../../src/core/optimizationEngi
 import { detectPythonToolchain } from '../../src/integrations/toolManager';
 import { renderOptimizationComparisonReportHtml } from '../../src/reporting/htmlExporter';
 import { buildOptimizationComparisonReport } from '../../src/reporting/reportBuilder';
+import { runProcess } from '../../src/security/processRunner';
 import { WorkspaceStateStore } from '../../src/utils/workspaceState';
 
 describe('Phase 5 — Benchmarking Engine & Report C', () => {
@@ -47,6 +48,7 @@ describe('Phase 5 — Benchmarking Engine & Report C', () => {
 
     assert.strictEqual(metrics.originalMedianMs, 21);
     assert.strictEqual(metrics.optimizedMedianMs, 4.5);
+    assert.ok(typeof metrics.speedupFactor === 'number');
     assert.ok(Math.abs(metrics.speedupFactor - 21 / 4.5) < 0.01);
     assert.strictEqual(metrics.memoryDeltaBytes, -10240);
   });
@@ -169,6 +171,7 @@ describe('Phase 5 — Benchmarking Engine & Report C', () => {
       const fibFinding = updatedFindings.find((f) => f.id === 'p5-fib');
       assert.ok(fibFinding?.optimization?.benchmark);
       assert.strictEqual(fibFinding.optimization.correctnessStatus, 'passed');
+      assert.ok(typeof fibFinding.optimization.benchmark.speedupFactor === 'number');
       assert.ok(
         fibFinding.optimization.benchmark.speedupFactor > 2,
         `Expected lru_cache speedup > 2x, got ${fibFinding.optimization.benchmark.speedupFactor}`
@@ -531,6 +534,204 @@ describe('Phase 5 — Benchmarking Engine & Report C', () => {
       assert.strictEqual(counts.failedCount, 1);
       assert.strictEqual(counts.improvedCount, 1);
       assert.strictEqual(counts.regressedCount, 1);
+    } finally {
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('suppresses misleading speedups on failed/inconclusive runs in benchmark_runner.py and Report C', async function () {
+    this.timeout(20000);
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'costlens-p5-suppress-'));
+    try {
+      const targetFile = path.join(tmpRoot, 'fast_fib.py');
+      const originalSource = [
+        'def naive_fib(n):',
+        '    if n <= 1:',
+        '        return n',
+        '    return naive_fib(n - 1) + naive_fib(n - 2)',
+        '',
+      ].join('\n');
+      const brokenCandidate = [
+        'def naive_fib(n):',
+        '    return 42',
+        '',
+      ].join('\n');
+      const fastCandidate = [
+        'import functools',
+        '@functools.lru_cache(maxsize=None)',
+        'def naive_fib(n):',
+        '    if n <= 1:',
+        '        return n',
+        '    return naive_fib(n - 1) + naive_fib(n - 2)',
+        '',
+      ].join('\n');
+      await fs.promises.writeFile(targetFile, originalSource, 'utf8');
+
+      const toolchain = await detectPythonToolchain({ rootPath: tmpRoot });
+      assert.ok(toolchain.python);
+      const runnerScript = path.resolve(__dirname, '../../../python/benchmark_runner.py');
+
+      // 1. Direct Python CLI check: failed correctness omits benchmark/speedup
+      const failProc = await runProcess(
+        toolchain.python.command,
+        [...toolchain.python.prefixArgs, '-B', runnerScript],
+        {
+          cwd: tmpRoot,
+          stdinData: JSON.stringify({
+            rootPath: tmpRoot,
+            targetFile,
+            candidateCode: brokenCandidate,
+            functionName: 'naive_fib',
+            callExpression: 'naive_fib(18)',
+            runs: 3,
+            warmupRuns: 1,
+            testMode: 'none',
+          }),
+        }
+      );
+      const failJson = JSON.parse(failProc.stdout.trim()) as {
+        correctnessStatus: string;
+        benchmark: unknown;
+      };
+      assert.strictEqual(failJson.correctnessStatus, 'failed');
+      assert.strictEqual(failJson.benchmark, null);
+
+      // 2. Direct Python CLI check: isolated timing loop gives large verified speedup on fast callable
+      const passProc = await runProcess(
+        toolchain.python.command,
+        [...toolchain.python.prefixArgs, '-B', runnerScript],
+        {
+          cwd: tmpRoot,
+          stdinData: JSON.stringify({
+            rootPath: tmpRoot,
+            targetFile,
+            candidateCode: fastCandidate,
+            functionName: 'naive_fib',
+            callExpression: 'naive_fib(20)',
+            runs: 5,
+            warmupRuns: 1,
+            testMode: 'none',
+          }),
+        }
+      );
+      const passJson = JSON.parse(passProc.stdout.trim()) as {
+        correctnessStatus: string;
+        benchmark: { speedupFactor: number; originalMedianMs: number; optimizedMedianMs: number; peakMemoryBytes?: number } | null;
+      };
+      assert.strictEqual(passJson.correctnessStatus, 'passed');
+      assert.ok(passJson.benchmark);
+      assert.ok(
+        passJson.benchmark.speedupFactor > 5,
+        `Expected isolated timing speedup > 5x on naive_fib(20), got ${passJson.benchmark.speedupFactor}`
+      );
+
+      // 3. Report C suppresses speedupFactor for failed & inconclusive entries even if numeric values exist
+      const env = {
+        os: 'test',
+        runtimeOrCompilerVersion: 'Python 3.12',
+        inputDescription: 'fn()',
+        profilerTool: 'costlens-benchmark-runner',
+        toolVersion: '1.0',
+        limitations: [],
+      };
+      const scanSummary: ProjectScanSummary = {
+        projectName: 'SuppressDemo',
+        rootPath: tmpRoot,
+        languageMode: 'python',
+        scannedAt: '2026-12-07T00:00:00.000Z',
+        durationMs: 10,
+        totalFilesScanned: 1,
+        totalLinesOfCode: 10,
+        pythonFileCount: 1,
+        cppFileCount: 0,
+        files: [],
+        detectedConfigs: [],
+        dependencies: [],
+        skippedFiles: [],
+        excludedCount: 0,
+        cancelled: false,
+      };
+      const report = buildOptimizationComparisonReport({
+        scanSummary,
+        benchmarkSummary: {
+          benchmarkedAt: '2026-12-07T00:00:00.000Z',
+          durationMs: 50,
+          runs: 3,
+          warmupRuns: 1,
+          totalEvaluated: 3,
+          passedCount: 1,
+          failedCount: 1,
+          inconclusiveCount: 1,
+          improvedCount: 1,
+          regressedCount: 0,
+          entries: [
+            {
+              findingId: 'ok-1',
+              filePath: targetFile,
+              relativePath: 'fast_fib.py',
+              ruleId: 'r-ok',
+              optimizationTitle: 'Verified Opt',
+              category: 'algorithmic',
+              evidenceSource: 'static-estimate',
+              correctnessStatus: 'passed',
+              benchmark: {
+                runs: 3,
+                warmupRuns: 1,
+                originalMedianMs: 12,
+                optimizedMedianMs: 2,
+                speedupFactor: 6,
+                environment: env,
+              },
+            },
+            {
+              findingId: 'inc-1',
+              filePath: targetFile,
+              relativePath: 'fast_fib.py',
+              ruleId: 'r-inc',
+              optimizationTitle: 'Inconclusive Opt',
+              category: 'memory',
+              evidenceSource: 'static-estimate',
+              correctnessStatus: 'inconclusive',
+              benchmark: {
+                runs: 3,
+                warmupRuns: 1,
+                originalMedianMs: 10,
+                optimizedMedianMs: 1,
+                speedupFactor: 99.9,
+                environment: env,
+              },
+            },
+            {
+              findingId: 'fail-1',
+              filePath: targetFile,
+              relativePath: 'fast_fib.py',
+              ruleId: 'r-fail',
+              optimizationTitle: 'Failed Opt',
+              category: 'memory',
+              evidenceSource: 'static-estimate',
+              correctnessStatus: 'failed',
+              benchmark: {
+                runs: 3,
+                warmupRuns: 1,
+                originalMedianMs: 10,
+                optimizedMedianMs: 0.5,
+                speedupFactor: 20.0,
+                environment: env,
+              },
+            },
+          ],
+          environment: env,
+          limitations: [],
+        },
+        findings: [],
+      });
+      assert.strictEqual(report.summary.bestSpeedupFactor, 6);
+      const html = renderOptimizationComparisonReportHtml(report, { includeExportButton: false });
+      assert.ok(html.includes('6.00x'));
+      assert.ok(!html.includes('99.90x'));
+      assert.ok(!html.includes('20.00x'));
+      assert.ok(html.includes('Blocked (failed)'));
+      assert.ok(html.includes('Unverified'));
     } finally {
       await fs.promises.rm(tmpRoot, { recursive: true, force: true });
     }
