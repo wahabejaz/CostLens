@@ -3,7 +3,9 @@ import {
   BenchmarkComparisonEntry,
   BenchmarkRunSummary,
   CostFinding,
+  OptimizationEditPreview,
   OptimizationSuggestion,
+  OptimizationTransformationKind,
   ProjectScanSummary,
   RuntimeProfilingSummary,
   StaticAnalysisSummary,
@@ -284,6 +286,46 @@ export class WorkspaceStateStore extends EventEmitter {
         ...summary,
         entries,
       },
+    };
+    this.emit('change', this.state);
+  }
+
+  /**
+   * Stores a developer-edited optimization candidate and resets stale
+   * correctness/benchmark state so Phase 5 verification reflects the edited code.
+   */
+  public updateOptimizationCandidate(
+    findingId: string,
+    patch: {
+      candidateCode: string;
+      candidateFilePath?: string;
+      editPreview: OptimizationEditPreview;
+      transformationKind?: OptimizationTransformationKind;
+    }
+  ): void {
+    const updatedFindings = this.state.findings.map((f) => {
+      if (f.id !== findingId || !f.optimization) {
+        return f;
+      }
+      return {
+        ...f,
+        optimization: {
+          ...f.optimization,
+          candidateCode: patch.candidateCode,
+          candidateFilePath: patch.candidateFilePath ?? f.optimization.candidateFilePath,
+          editPreview: patch.editPreview,
+          transformationKind: patch.transformationKind ?? 'code-transformation',
+          correctnessStatus: 'unverified' as const,
+          correctnessDetails:
+            'Candidate edited by developer; run Verify & Benchmark or inspect diff before applying.',
+          benchmark: undefined,
+        },
+      };
+    });
+
+    this.state = {
+      ...this.state,
+      findings: updatedFindings,
     };
     this.emit('change', this.state);
   }

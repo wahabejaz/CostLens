@@ -63,6 +63,15 @@ export interface RuntimeEnvironment {
   limitations: string[];
 }
 
+export interface TimeitMeasurement {
+  targetFunction: string;
+  iterations: number;
+  minPerIterMs: number;
+  medianPerIterMs: number;
+  samplesMs: number[];
+  error?: string;
+}
+
 /**
  * Measured execution metrics collected by runtime profilers.
  */
@@ -71,6 +80,8 @@ export interface RuntimeMetrics {
   selfTimeMs?: number;
   totalTimeMs?: number;
   cpuPercent?: number;
+  selfCpuPercent?: number;
+  cumulativeCpuPercent?: number;
   peakMemoryBytes?: number;
   allocatedBytes?: number;
   callCount?: number;
@@ -109,6 +120,8 @@ export type OptimizationCategory =
 
 export type EvidenceSource = 'profiler-confirmed' | 'static-estimate';
 
+export type OptimizationTransformationKind = 'code-transformation' | 'guidance-only';
+
 export interface OptimizationEditPreview {
   filePath: string;
   targetRange: SourceRange;
@@ -124,6 +137,7 @@ export interface OptimizationSuggestion {
   title: string;
   strategyTitle: string;
   category: OptimizationCategory;
+  transformationKind?: OptimizationTransformationKind;
   rationale: string;
   explanation: string;
   expectedComplexityDelta?: string;
@@ -267,6 +281,8 @@ export interface ProfiledFunctionSummary {
   selfTimeMs: number;
   totalTimeMs: number;
   cpuPercent: number;
+  selfCpuPercent?: number;
+  cumulativeCpuPercent?: number;
   pythonCpuPercent?: number;
   cCpuPercent?: number;
   peakMemoryBytes?: number;
@@ -274,6 +290,7 @@ export interface ProfiledFunctionSummary {
   callCount?: number;
   confirmedBottleneck: boolean;
   sourceProfiler: string;
+  timeit?: TimeitMeasurement;
 }
 
 export interface RuntimeProfilingSummary {
@@ -287,6 +304,7 @@ export interface RuntimeProfilingSummary {
   confirmedBottlenecksCount: number;
   runtimeOnlyCount: number;
   functions: ProfiledFunctionSummary[];
+  timeit?: TimeitMeasurement;
   environment: RuntimeEnvironment;
   limitations: string[];
 }

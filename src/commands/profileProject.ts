@@ -270,12 +270,24 @@ export async function runProfileProjectCommand(
               signal: controller.signal,
             });
           } else {
-            progress.report({ message: 'Checking Python & Scalene toolchain...' });
-            pythonToolchain = await detectPythonToolchain({
-              rootPath: scanSummary.rootPath,
-              configuredPythonPath,
-              timeoutMs,
-            });
+            const cachedToolchain = store.getSnapshot().pythonToolchain;
+            const trimmedConfigured = configuredPythonPath.trim();
+            const canReuseCached =
+              Boolean(cachedToolchain?.python) &&
+              (trimmedConfigured.length === 0 ||
+                cachedToolchain?.python?.command === trimmedConfigured ||
+                cachedToolchain?.python?.executablePath === trimmedConfigured);
+
+            if (canReuseCached && cachedToolchain) {
+              pythonToolchain = cachedToolchain;
+            } else {
+              progress.report({ message: 'Checking Python & Scalene toolchain...' });
+              pythonToolchain = await detectPythonToolchain({
+                rootPath: scanSummary.rootPath,
+                configuredPythonPath,
+                timeoutMs,
+              });
+            }
 
             if (!pythonToolchain.python) {
               throw new Error(
