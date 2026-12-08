@@ -10,12 +10,65 @@ import {
 import { runCppOptimizationBenchmark } from '../benchmarking/cppBenchmarkRunner';
 import { CostFinding, ScannedFileInfo } from '../core/findings';
 import { rankOptimizationFindings } from '../core/optimizationEngine';
-import { detectCppToolchain, detectPythonToolchain } from '../integrations/toolManager';
+import { CppToolchainStatus, detectCppToolchain, detectPythonToolchain } from '../integrations/toolManager';
 import { resolveSafePath } from '../security/pathValidator';
 import { parseCliArgs } from '../utils/cliArgs';
 import { Logger } from '../utils/logger';
 import { WorkspaceStateStore } from '../utils/workspaceState';
 import { runAnalyzeProjectCommand } from './analyzeProject';
+
+function canReuseCachedCppToolchain(
+  cached: CppToolchainStatus | undefined,
+  configuredCompilerPath: string,
+  configuredGoogleBenchmarkPath: string
+): cached is CppToolchainStatus {
+  if (!cached) {
+    return false;
+  }
+  const compilerTrimmed = configuredCompilerPath.trim();
+  if (
+    compilerTrimmed.length > 0 &&
+    cached.compiler?.command !== compilerTrimmed &&
+    cached.compiler?.displayPath !== compilerTrimmed
+  ) {
+    return false;
+  }
+  const gbTrimmed = configuredGoogleBenchmarkPath.trim();
+  if (gbTrimmed.length > 0) {
+    const resolvedGb = path.resolve(gbTrimmed);
+    const resolvedPrefix = cached.googleBenchmark.cmakePrefixPath
+      ? path.resolve(cached.googleBenchmark.cmakePrefixPath)
+      : undefined;
+    if (!cached.googleBenchmark.available || (resolvedPrefix && resolvedPrefix !== resolvedGb)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function resolveCppToolchainForBenchmark(options: {
+  cached?: CppToolchainStatus;
+  rootPath: string;
+  configuredCompilerPath: string;
+  configuredGoogleBenchmarkPath: string;
+  timeoutMs: number;
+}): Promise<CppToolchainStatus> {
+  if (
+    canReuseCachedCppToolchain(
+      options.cached,
+      options.configuredCompilerPath,
+      options.configuredGoogleBenchmarkPath
+    )
+  ) {
+    return options.cached;
+  }
+  return detectCppToolchain({
+    rootPath: options.rootPath,
+    configuredCompilerPath: options.configuredCompilerPath,
+    configuredGoogleBenchmarkPath: options.configuredGoogleBenchmarkPath,
+    timeoutMs: options.timeoutMs,
+  });
+}
 
 export interface BenchmarkWorkloadSelection {
   entryFile?: string;
@@ -245,13 +298,13 @@ export async function executeBenchmarkForFinding(
 
   const cppToolchain =
     finding.language === 'cpp'
-      ? snapshot.cppToolchain ??
-        (await detectCppToolchain({
+      ? await resolveCppToolchainForBenchmark({
+          cached: snapshot.cppToolchain,
           rootPath,
           configuredCompilerPath: configuredCppCompiler,
           configuredGoogleBenchmarkPath: configuredGoogleBenchmark,
           timeoutMs,
-        }))
+        })
       : undefined;
 
   return vscode.window.withProgress(
@@ -464,13 +517,13 @@ export async function runBenchmarkOptimizationCommand(
       }))
     : undefined;
   const cppToolchain = hasCpp
-    ? snapshot.cppToolchain ??
-      (await detectCppToolchain({
+    ? await resolveCppToolchainForBenchmark({
+        cached: snapshot.cppToolchain,
         rootPath: scanSummary.rootPath,
         configuredCompilerPath: configuredCppCompiler,
         configuredGoogleBenchmarkPath: configuredGoogleBenchmark,
         timeoutMs,
-      }))
+      })
     : undefined;
 
   return vscode.window.withProgress(
