@@ -315,7 +315,9 @@ export interface CppToolStatus {
   useWsl?: boolean;
   includeDirs?: string[];
   libraryDirs?: string[];
+  binDirs?: string[];
   libraries?: string[];
+  cmakePrefixPath?: string;
   installHint?: string;
   reason?: string;
 }
@@ -327,6 +329,7 @@ export interface CppToolchainStatus {
   callgrind: CppToolStatus;
   googleBenchmark: CppToolStatus;
   compileCommandsPath?: string;
+  cmakeToolchainFile?: string;
   limitations: string[];
 }
 
@@ -444,6 +447,38 @@ function getCompilerPathCandidates(configuredPath?: string): Array<{
   return candidates;
 }
 
+export function discoverCmakeToolchainFile(options: {
+  rootPath: string;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  fileExists?: (p: string) => boolean;
+}): string | undefined {
+  const plat = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  const exists = options.fileExists ?? fs.existsSync;
+
+  const candidates: string[] = [];
+  if (env.CMAKE_TOOLCHAIN_FILE?.trim()) {
+    candidates.push(env.CMAKE_TOOLCHAIN_FILE.trim());
+  }
+  if (env.VCPKG_ROOT?.trim()) {
+    candidates.push(path.join(env.VCPKG_ROOT.trim(), 'scripts', 'buildsystems', 'vcpkg.cmake'));
+  }
+  candidates.push(path.join(options.rootPath, 'vcpkg', 'scripts', 'buildsystems', 'vcpkg.cmake'));
+  if (plat === 'win32') {
+    candidates.push('C:\\vcpkg\\scripts\\buildsystems\\vcpkg.cmake');
+  } else {
+    candidates.push('/opt/vcpkg/scripts/buildsystems/vcpkg.cmake', '/usr/local/vcpkg/scripts/buildsystems/vcpkg.cmake');
+  }
+
+  for (const candidate of candidates) {
+    if (exists(candidate)) {
+      return path.resolve(candidate);
+    }
+  }
+  return undefined;
+}
+
 export function discoverGoogleBenchmarkInstall(options: {
   rootPath: string;
   configuredPath?: string;
@@ -456,11 +491,19 @@ export function discoverGoogleBenchmarkInstall(options: {
   prefix?: string;
   includeDirs: string[];
   libraryDirs: string[];
+  binDirs: string[];
   libraries: string[];
+  cmakeToolchainFile?: string;
 } {
   const plat = options.platform ?? process.platform;
   const env = options.env ?? process.env;
   const exists = options.fileExists ?? fs.existsSync;
+  const cmakeToolchainFile = discoverCmakeToolchainFile({
+    rootPath: options.rootPath,
+    env,
+    platform: plat,
+    fileExists: exists,
+  });
   const triplets =
     plat === 'win32'
       ? ['x64-windows', 'x64-windows-static', 'x86-windows']
@@ -515,9 +558,14 @@ export function discoverGoogleBenchmarkInstall(options: {
     if (exists(header)) {
       const includeDirs = [path.join(prefix, 'include')];
       const libraryDirs: string[] = [];
+      const binDirs: string[] = [];
       const libCandidate = path.join(prefix, 'lib');
       if (exists(libCandidate)) {
         libraryDirs.push(libCandidate);
+      }
+      const binCandidate = path.join(prefix, 'bin');
+      if (exists(binCandidate)) {
+        binDirs.push(binCandidate);
       }
       const libraries =
         plat === 'win32' ? ['benchmark', 'shlwapi'] : ['benchmark', 'pthread'];
@@ -526,7 +574,9 @@ export function discoverGoogleBenchmarkInstall(options: {
         prefix,
         includeDirs,
         libraryDirs,
+        binDirs,
         libraries,
+        cmakeToolchainFile,
       };
     }
   }
@@ -535,7 +585,9 @@ export function discoverGoogleBenchmarkInstall(options: {
     found: false,
     includeDirs: [],
     libraryDirs: [],
+    binDirs: [],
     libraries: [],
+    cmakeToolchainFile,
   };
 }
 
@@ -689,7 +741,9 @@ export async function detectCppToolchain(options: {
       version: 'header-detected',
       includeDirs: gbenchInstall.includeDirs,
       libraryDirs: gbenchInstall.libraryDirs,
+      binDirs: gbenchInstall.binDirs,
       libraries: gbenchInstall.libraries,
+      cmakePrefixPath: gbenchInstall.prefix,
     };
   } else {
     const gbenchProbe = await probeBinaryVersion('pkg-config', ['--modversion', 'benchmark'], timeoutMs);
@@ -751,6 +805,7 @@ export async function detectCppToolchain(options: {
     callgrind,
     googleBenchmark,
     compileCommandsPath,
+    cmakeToolchainFile: gbenchInstall.cmakeToolchainFile,
     limitations,
   };
 }

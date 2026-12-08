@@ -11,8 +11,13 @@ import {
 import { prepareOptimizationCandidate } from '../core/optimizationEngine';
 import {
   buildCppCompileArgs,
+  buildRuntimeExecutionEnv,
+  CompileCommandInfo,
+  hasMainEntrypoint,
+  mergeCompileCommandFlags,
   normalizeComparePath,
   parseCompileCommandsJson,
+  rebaseFlagsForStagedWorkspace,
   resolveCompanionCppSources,
   resolveMsvcEnv,
   stageCppWorkspaceCopy,
@@ -219,6 +224,7 @@ export interface CppBenchmarkOptions {
   warmupRuns?: number;
   timeoutMs?: number;
   signal?: AbortSignal;
+  runProcessFn?: typeof runProcess;
 }
 
 export interface CppBenchmarkResult {
@@ -234,46 +240,214 @@ export interface CppBenchmarkResult {
   error?: string;
 }
 
-async function discoverStandaloneCppTestFile(
-  rootPath: string,
-  explicitTestFile?: string
-): Promise<string | undefined> {
-  if (explicitTestFile?.trim()) {
-    const resolved = await resolveSafePath(rootPath, explicitTestFile);
-    return fs.existsSync(resolved) ? resolved : undefined;
+async function tryRunProcess(
+  execFn: typeof runProcess,
+  command: string,
+  args: readonly string[],
+  options: Parameters<typeof runProcess>[2]
+): Promise<
+  | { ok: true; result: Awaited<ReturnType<typeof runProcess>> }
+  | { ok: false; error: string }
+> {
+  try {
+    const result = await execFn(command, args, options);
+    if (result.timedOut) {
+      return { ok: false, error: `Timed out executing ${path.basename(command)}` };
+    }
+    if (result.cancelled) {
+      return { ok: false, error: `Cancelled executing ${path.basename(command)}` };
+    }
+    return { ok: true, result };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export type CppTestFileKind = 'standalone' | 'framework-dependent' | 'helper';
+
+export interface DiscoveredCppTestCandidate {
+  filePath: string;
+  kind: CppTestFileKind;
+  reason: string;
+}
+
+export interface CppTestDiscoveryResult {
+  standaloneFiles: string[];
+  frameworkDependentFiles: string[];
+  helperFiles: string[];
+  hasCmakeTests: boolean;
+}
+
+const CPP_HEADER_EXTS = new Set(['.h', '.hpp', '.hh', '.hxx', '.h++']);
+
+function isCppTestFilename(fileName: string): boolean {
+  const lower = fileName.toLowerCase();
+  return (
+    /^test_.+\.(?:cpp|cc|cxx)$/.test(lower) ||
+    /_test\.(?:cpp|cc|cxx)$/.test(lower) ||
+    /^tests?\.(?:cpp|cc|cxx)$/.test(lower)
+  );
+}
+
+/**
+ * Classifies a candidate C++ test file as standalone, framework-dependent, or
+ * helper-only so external test verification never compiles arbitrary files blindly
+ * and never relies on `compile_commands.json` as a linker-library guarantee.
+ */
+export function classifyCppTestCandidate(
+  filePath: string,
+  content: string,
+  _compileCommands: readonly CompileCommandInfo[] = []
+): DiscoveredCppTestCandidate {
+  const hasMain = hasMainEntrypoint(content);
+  const includesExternalFramework =
+    /#\s*include\s*[<"](?:gtest\/gtest\.h|gmock\/gmock\.h|boost\/test\/|catch2\/|doctest\/)/.test(
+      content
+    );
+  const usesTestMacros =
+    /\b(?:TEST|TEST_F|TEST_P|TYPED_TEST|TEST_CASE|SCENARIO|BOOST_AUTO_TEST_CASE)\s*\(/.test(
+      content
+    );
+
+  if (!hasMain) {
+    if (includesExternalFramework || usesTestMacros) {
+      return {
+        filePath,
+        kind: 'framework-dependent',
+        reason: 'Uses unit-test framework macros without a standalone entrypoint.',
+      };
+    }
+    return {
+      filePath,
+      kind: 'helper',
+      reason: 'Defines no test entrypoint (treated as helper/support file).',
+    };
   }
 
-  for (const sub of ['test', 'tests']) {
-    const dir = path.join(rootPath, sub);
-    if (!fs.existsSync(dir)) {
-      continue;
-    }
+  if (includesExternalFramework) {
+    return {
+      filePath,
+      kind: 'framework-dependent',
+      reason: 'Includes external test framework headers requiring CMake/CTest or framework linkage.',
+    };
+  }
+
+  return {
+    filePath,
+    kind: 'standalone',
+    reason: 'Defines a self-contained test entrypoint.',
+  };
+}
+
+function findCtestTestfile(rootPath: string): boolean {
+  const directCandidates = [
+    path.join(rootPath, 'build', 'CTestTestfile.cmake'),
+    path.join(rootPath, 'out', 'build', 'CTestTestfile.cmake'),
+  ];
+  if (directCandidates.some((p) => fs.existsSync(p))) {
+    return true;
+  }
+  const outBuild = path.join(rootPath, 'out', 'build');
+  if (fs.existsSync(outBuild)) {
     try {
-      const entries = await fs.promises.readdir(dir, { withFileTypes: true });
-      for (const ent of entries) {
-        if (!ent.isFile()) {
-          continue;
-        }
-        const lower = ent.name.toLowerCase();
-        if (
-          (lower.startsWith('test_') || lower.endsWith('_test.cpp') || lower === 'tests.cpp') &&
-          ['.cpp', '.cc', '.cxx'].includes(path.extname(lower))
-        ) {
-          return path.join(dir, ent.name);
+      for (const ent of fs.readdirSync(outBuild, { withFileTypes: true })) {
+        if (ent.isDirectory() && fs.existsSync(path.join(outBuild, ent.name, 'CTestTestfile.cmake'))) {
+          return true;
         }
       }
     } catch {
-      // Ignore unreadable test directory
+      // Ignore unreadable out/build directory
+    }
+  }
+  return false;
+}
+
+export async function discoverCppTestCandidates(
+  rootPath: string,
+  explicitTestFile?: string,
+  compileCommands: readonly CompileCommandInfo[] = []
+): Promise<CppTestDiscoveryResult> {
+  const standaloneFiles: string[] = [];
+  const frameworkDependentFiles: string[] = [];
+  const helperFiles: string[] = [];
+
+  const classifyAndPush = async (candidatePath: string) => {
+    try {
+      const text = await fs.promises.readFile(candidatePath, 'utf8');
+      const classified = classifyCppTestCandidate(candidatePath, text, compileCommands);
+      if (classified.kind === 'standalone') {
+        standaloneFiles.push(candidatePath);
+      } else if (classified.kind === 'framework-dependent') {
+        frameworkDependentFiles.push(candidatePath);
+      } else {
+        helperFiles.push(candidatePath);
+      }
+    } catch {
+      // Ignore unreadable test file
+    }
+  };
+
+  if (explicitTestFile?.trim()) {
+    const resolved = await resolveSafePath(rootPath, explicitTestFile);
+    if (fs.existsSync(resolved)) {
+      await classifyAndPush(resolved);
+    }
+  } else {
+    const discoveredPaths: string[] = [];
+    for (const sub of ['test', 'tests']) {
+      const dir = path.join(rootPath, sub);
+      if (!fs.existsSync(dir)) {
+        continue;
+      }
+      try {
+        const entries = await fs.promises.readdir(dir, { withFileTypes: true });
+        for (const ent of entries) {
+          if (ent.isFile() && isCppTestFilename(ent.name)) {
+            discoveredPaths.push(path.join(dir, ent.name));
+          }
+        }
+      } catch {
+        // Ignore unreadable test directory
+      }
+    }
+    discoveredPaths.sort();
+    for (const p of discoveredPaths) {
+      await classifyAndPush(p);
     }
   }
 
-  return undefined;
+  let hasCmakeTests = false;
+  const cmakeFile = path.join(rootPath, 'CMakeLists.txt');
+  if (fs.existsSync(cmakeFile)) {
+    if (findCtestTestfile(rootPath)) {
+      hasCmakeTests = true;
+    } else {
+      try {
+        const cmakeText = await fs.promises.readFile(cmakeFile, 'utf8');
+        hasCmakeTests = /\b(?:enable_testing|add_test|gtest_discover_tests|catch_discover_tests)\s*\(/i.test(
+          cmakeText
+        );
+      } catch {
+        hasCmakeTests = false;
+      }
+    }
+  }
+
+  return {
+    standaloneFiles,
+    frameworkDependentFiles,
+    helperFiles,
+    hasCmakeTests,
+  };
 }
 
 /**
  * Executes external C++ verification via standalone C++ test files or CMake/CTest
  * on both original and staged candidate sources so `verifyGoogleBenchmarkCorrectness()`
- * receives an authentic verification result.
+ * receives a conservative, authentic verification result.
  */
 export async function runExternalCppVerification(options: {
   rootPath: string;
@@ -287,8 +461,11 @@ export async function runExternalCppVerification(options: {
   toStagedPath: (absPath: string) => string;
   tmpDir: string;
   testFile?: string;
+  toolchain?: CppToolchainStatus;
+  compileCommands?: readonly CompileCommandInfo[];
   timeoutMs: number;
   signal?: AbortSignal;
+  runProcessFn?: typeof runProcess;
 }): Promise<{ externalTestsPassed?: boolean; detail?: string }> {
   const {
     rootPath,
@@ -302,124 +479,390 @@ export async function runExternalCppVerification(options: {
     toStagedPath,
     tmpDir,
     testFile,
+    toolchain,
+    compileCommands = [],
     timeoutMs,
     signal,
+    runProcessFn = runProcess,
   } = options;
 
-  const resolvedTestFile = await discoverStandaloneCppTestFile(rootPath, testFile);
-  if (resolvedTestFile) {
+  const discovery = await discoverCppTestCandidates(rootPath, testFile, compileCommands);
+  const runEnv = buildRuntimeExecutionEnv(toolchain?.googleBenchmark.binDirs, compilerEnv);
+  const targetIsHeader = CPP_HEADER_EXTS.has(path.extname(targetSafe).toLowerCase());
+  const targetText = await fs.promises.readFile(targetSafe, 'utf8').catch(() => '');
+  const targetDefinesMain = !targetIsHeader && hasMainEntrypoint(targetText);
+  let standaloneFallbackNote: string | undefined;
+
+  // 1. Standalone C++ test files: verify ALL baselines first, then verify candidates
+  if (discovery.standaloneFiles.length > 0 && !targetDefinesMain) {
     const exeSuffix = process.platform === 'win32' ? '.exe' : '';
-    const testOrigExe = path.join(tmpDir, `test_orig${exeSuffix}`);
-    const testCandExe = path.join(tmpDir, `test_cand${exeSuffix}`);
-    const testOrigObj = path.join(tmpDir, '_obj_test_orig');
-    const testCandObj = path.join(tmpDir, '_obj_test_cand');
-    await fs.promises.mkdir(testOrigObj, { recursive: true });
-    await fs.promises.mkdir(testCandObj, { recursive: true });
+    const testCompanionSet = new Set(companionSources.map((s) => path.resolve(s)));
+    if (!targetIsHeader) {
+      testCompanionSet.add(path.resolve(targetSafe));
+    }
+    for (const resolvedTestFile of discovery.standaloneFiles) {
+      const testHelpers = await resolveCompanionCppSources(rootPath, resolvedTestFile, compileCommands);
+      for (const h of testHelpers) {
+        testCompanionSet.add(path.resolve(h));
+      }
+    }
+    const safeCompanions = Array.from(testCompanionSet);
 
-    const origSources = Array.from(
-      new Set([resolvedTestFile, ...companionSources.filter((s) => path.resolve(s) !== path.resolve(resolvedTestFile))])
-    );
-    const candSources = origSources.map(toStagedPath);
-    const candTestFile = toStagedPath(resolvedTestFile);
+    interface PreparedStandaloneTest {
+      testName: string;
+      resolvedTestFile: string;
+      candTestFile: string;
+      origSources: string[];
+      candSources: string[];
+      origFlags: string[];
+      candFlags: string[];
+      extraIncludeDirs: string[];
+      libraryDirs: string[];
+      libraries: string[];
+      testOrigExe: string;
+      testCandExe: string;
+      testOrigObj: string;
+      testCandObj: string;
+    }
 
-    const origComp = await runProcess(
-      compiler.command,
-      buildCppCompileArgs({
-        compiler,
-        compileFlags,
-        sources: origSources,
-        includeDirs: [path.dirname(resolvedTestFile), path.dirname(targetSafe), rootPath],
-        outputExe: testOrigExe,
-        objDir: testOrigObj,
-      }),
-      { cwd: rootPath, env: compilerEnv, timeoutMs, signal }
-    );
-    if (origComp.exitCode !== 0) {
+    const preparedTests: PreparedStandaloneTest[] = [];
+    for (let idx = 0; idx < discovery.standaloneFiles.length; idx++) {
+      const resolvedTestFile = discovery.standaloneFiles[idx];
+      const testName = path.basename(resolvedTestFile);
+      const testText = await fs.promises.readFile(resolvedTestFile, 'utf8').catch(() => '');
+      const testOrigExe = path.join(tmpDir, `test_orig_${idx}${exeSuffix}`);
+      const testCandExe = path.join(tmpDir, `test_cand_${idx}${exeSuffix}`);
+      const testOrigObj = path.join(tmpDir, `_obj_test_orig_${idx}`);
+      const testCandObj = path.join(tmpDir, `_obj_test_cand_${idx}`);
+      await fs.promises.mkdir(testOrigObj, { recursive: true });
+      await fs.promises.mkdir(testCandObj, { recursive: true });
+
+      const origSources = Array.from(
+        new Set([
+          resolvedTestFile,
+          ...safeCompanions.filter((s) => normalizeComparePath(s) !== normalizeComparePath(resolvedTestFile)),
+        ])
+      );
+      const candSources = origSources.map(toStagedPath);
+      const candTestFile = toStagedPath(resolvedTestFile);
+      const merged = mergeCompileCommandFlags(compileCommands, origSources, compileFlags);
+      const needsGbench = /\bbenchmark\/benchmark\.h\b/.test(testText);
+      const extraIncludeDirs = needsGbench ? toolchain?.googleBenchmark.includeDirs ?? [] : [];
+      const libraryDirs = Array.from(
+        new Set([
+          ...merged.libraryDirs,
+          ...(needsGbench ? toolchain?.googleBenchmark.libraryDirs ?? [] : []),
+        ])
+      );
+      const libraries = Array.from(
+        new Set([
+          ...merged.libraries,
+          ...(needsGbench ? toolchain?.googleBenchmark.libraries ?? [] : []),
+        ])
+      );
+
+      preparedTests.push({
+        testName,
+        resolvedTestFile,
+        candTestFile,
+        origSources,
+        candSources,
+        origFlags: merged.flags,
+        candFlags: rebaseFlagsForStagedWorkspace(merged.flags, rootPath, candStageDir),
+        extraIncludeDirs,
+        libraryDirs,
+        libraries,
+        testOrigExe,
+        testCandExe,
+        testOrigObj,
+        testCandObj,
+      });
+    }
+
+    // Phase 1A: establish baseline health across all standalone tests before judging candidate
+    let baselineCompileAborted = false;
+    for (const item of preparedTests) {
+      const origCompProc = await tryRunProcess(
+        runProcessFn,
+        compiler.command,
+        buildCppCompileArgs({
+          compiler,
+          compileFlags: item.origFlags,
+          sources: item.origSources,
+          includeDirs: [
+            path.dirname(item.resolvedTestFile),
+            path.dirname(targetSafe),
+            rootPath,
+            ...item.extraIncludeDirs,
+          ],
+          outputExe: item.testOrigExe,
+          objDir: item.testOrigObj,
+          libraryDirs: item.libraryDirs,
+          libraries: item.libraries,
+        }),
+        { cwd: rootPath, env: compilerEnv, timeoutMs, signal }
+      );
+      if (!origCompProc.ok) {
+        standaloneFallbackNote = `Baseline C++ test '${item.testName}' compiler launch failed: ${origCompProc.error}`;
+        baselineCompileAborted = true;
+        break;
+      }
+      if (origCompProc.result.exitCode !== 0) {
+        standaloneFallbackNote = `Baseline C++ test '${item.testName}' failed to compile (exit ${origCompProc.result.exitCode}): ${origCompProc.result.stderr.trim() || origCompProc.result.stdout.trim() || 'compile error'}`;
+        baselineCompileAborted = true;
+        break;
+      }
+
+      const origRunProc = await tryRunProcess(runProcessFn, item.testOrigExe, [], {
+        cwd: rootPath,
+        env: runEnv,
+        timeoutMs,
+        signal,
+      });
+      if (!origRunProc.ok) {
+        return {
+          externalTestsPassed: undefined,
+          detail: `Baseline C++ test '${item.testName}' execution failed before optimization: ${origRunProc.error}`,
+        };
+      }
+      if (origRunProc.result.exitCode !== 0) {
+        return {
+          externalTestsPassed: undefined,
+          detail: `Baseline C++ test '${item.testName}' failed (exit ${origRunProc.result.exitCode}) before optimization.`,
+        };
+      }
+    }
+
+    if (baselineCompileAborted) {
+      if (!discovery.hasCmakeTests) {
+        return {
+          externalTestsPassed: undefined,
+          detail: standaloneFallbackNote,
+        };
+      }
+      // Fall through to CMake/CTest when standalone direct compilation could not resolve project dependencies
+    } else {
+      // Phase 1B: all baseline standalone tests passed; verify candidate builds & runs
+      for (const item of preparedTests) {
+        const candCompProc = await tryRunProcess(
+          runProcessFn,
+          compiler.command,
+          buildCppCompileArgs({
+            compiler,
+            compileFlags: item.candFlags,
+            sources: item.candSources,
+            includeDirs: [
+              path.dirname(item.candTestFile),
+              path.dirname(stagedTarget),
+              candStageDir,
+              ...item.extraIncludeDirs,
+            ],
+            outputExe: item.testCandExe,
+            objDir: item.testCandObj,
+            libraryDirs: item.libraryDirs,
+            libraries: item.libraries,
+          }),
+          { cwd: candStageDir, env: compilerEnv, timeoutMs, signal }
+        );
+        if (!candCompProc.ok) {
+          return {
+            externalTestsPassed: false,
+            detail: `Candidate C++ test '${item.testName}' compiler launch failed: ${candCompProc.error}`,
+          };
+        }
+        if (candCompProc.result.exitCode !== 0) {
+          return {
+            externalTestsPassed: false,
+            detail: `Candidate C++ test '${item.testName}' failed to compile: ${candCompProc.result.stderr.trim() || candCompProc.result.stdout.trim() || `exit ${candCompProc.result.exitCode}`}`,
+          };
+        }
+
+        const candRunProc = await tryRunProcess(runProcessFn, item.testCandExe, [], {
+          cwd: candStageDir,
+          env: runEnv,
+          timeoutMs,
+          signal,
+        });
+        if (!candRunProc.ok) {
+          return {
+            externalTestsPassed: false,
+            detail: `Candidate C++ test '${item.testName}' execution failed: ${candRunProc.error}`,
+          };
+        }
+        if (candRunProc.result.exitCode !== 0) {
+          return {
+            externalTestsPassed: false,
+            detail: `Candidate failed C++ test '${item.testName}' (exit ${candRunProc.result.exitCode}).`,
+          };
+        }
+      }
+
+      return {
+        externalTestsPassed: true,
+        detail: `C++ standalone test(s) passed on both baseline and candidate (${preparedTests
+          .map((t) => t.testName)
+          .join(', ')}).`,
+      };
+    }
+  }
+
+  // 2. CMake/CTest path (baseline verified before blaming candidate; forwards toolchain/prefix/multi-config args)
+  if (discovery.hasCmakeTests) {
+    const cmakeConfigureArgs: string[] = [];
+    if (toolchain?.cmakeToolchainFile) {
+      cmakeConfigureArgs.push(`-DCMAKE_TOOLCHAIN_FILE=${toolchain.cmakeToolchainFile}`);
+    }
+    const prefixCandidates = [
+      toolchain?.googleBenchmark.cmakePrefixPath,
+      process.env.CMAKE_PREFIX_PATH,
+    ].filter((v): v is string => Boolean(v && v.trim()));
+    if (prefixCandidates.length > 0) {
+      cmakeConfigureArgs.push(`-DCMAKE_PREFIX_PATH=${prefixCandidates.join(';')}`);
+    }
+    if (compiler.kind !== 'cl') {
+      cmakeConfigureArgs.push(`-DCMAKE_CXX_COMPILER=${compiler.command}`);
+    }
+
+    const isDebugFlags = compileFlags.some((f) => f === '-O0' || f === '/Od' || f === '/DEBUG');
+    const cmakeBuildConfig = isDebugFlags ? 'Debug' : 'Release';
+    const isMultiConfigGenerator = (buildDir: string): boolean => {
+      if (compiler.kind === 'cl') {
+        return true;
+      }
+      const cachePath = path.join(buildDir, 'CMakeCache.txt');
+      if (fs.existsSync(cachePath)) {
+        try {
+          return /CMAKE_CONFIGURATION_TYPES:/m.test(fs.readFileSync(cachePath, 'utf8'));
+        } catch {
+          return false;
+        }
+      }
+      return false;
+    };
+
+    const runCtestSuite = async (sourceDir: string, buildDir: string) => {
+      const cfgProc = await tryRunProcess(
+        runProcessFn,
+        'cmake',
+        ['-S', sourceDir, '-B', buildDir, ...cmakeConfigureArgs],
+        { cwd: sourceDir, env: compilerEnv, timeoutMs, signal }
+      );
+      if (!cfgProc.ok) {
+        return { ok: false as const, stage: 'configure' as const, output: cfgProc.error };
+      }
+      if (cfgProc.result.exitCode !== 0) {
+        return {
+          ok: false as const,
+          stage: 'configure' as const,
+          output:
+            cfgProc.result.stderr.trim() ||
+            cfgProc.result.stdout.trim() ||
+            `exit ${cfgProc.result.exitCode}`,
+        };
+      }
+
+      const multiConfig = isMultiConfigGenerator(buildDir);
+      const buildArgs = multiConfig
+        ? ['--build', buildDir, '--config', cmakeBuildConfig]
+        : ['--build', buildDir];
+      const buildProc = await tryRunProcess(runProcessFn, 'cmake', buildArgs, {
+        cwd: sourceDir,
+        env: compilerEnv,
+        timeoutMs,
+        signal,
+      });
+      if (!buildProc.ok) {
+        return { ok: false as const, stage: 'build' as const, output: buildProc.error };
+      }
+      if (buildProc.result.exitCode !== 0) {
+        return {
+          ok: false as const,
+          stage: 'build' as const,
+          output:
+            buildProc.result.stderr.trim() ||
+            buildProc.result.stdout.trim() ||
+            `exit ${buildProc.result.exitCode}`,
+        };
+      }
+
+      const ctestArgs = multiConfig
+        ? ['--test-dir', buildDir, '-C', cmakeBuildConfig, '--output-on-failure']
+        : ['--test-dir', buildDir, '--output-on-failure'];
+      const ctestProc = await tryRunProcess(runProcessFn, 'ctest', ctestArgs, {
+        cwd: sourceDir,
+        env: runEnv,
+        timeoutMs,
+        signal,
+      });
+      if (!ctestProc.ok) {
+        return { ok: false as const, stage: 'test' as const, output: ctestProc.error };
+      }
+      if (ctestProc.result.exitCode !== 0) {
+        return {
+          ok: false as const,
+          stage: 'test' as const,
+          output:
+            ctestProc.result.stderr.trim() ||
+            ctestProc.result.stdout.trim() ||
+            `exit ${ctestProc.result.exitCode}`,
+        };
+      }
+      return { ok: true as const };
+    };
+
+    const ctestOrigBuildDir = path.join(tmpDir, '_ctest_orig_build');
+    const origCtest = await runCtestSuite(rootPath, ctestOrigBuildDir);
+    if (!origCtest.ok) {
+      const combined = [
+        standaloneFallbackNote,
+        `Baseline CMake/CTest ${origCtest.stage} failed prior to optimization: ${origCtest.output}`,
+      ]
+        .filter(Boolean)
+        .join(' | ');
       return {
         externalTestsPassed: undefined,
-        detail: `Baseline C++ test '${path.basename(resolvedTestFile)}' failed to compile.`,
+        detail: combined,
       };
     }
 
-    const origRun = await runProcess(testOrigExe, [], { cwd: rootPath, timeoutMs, signal });
-    if (origRun.exitCode !== 0) {
-      return {
-        externalTestsPassed: undefined,
-        detail: `Baseline C++ test '${path.basename(resolvedTestFile)}' failed (exit ${origRun.exitCode}) before optimization.`,
-      };
-    }
-
-    const candComp = await runProcess(
-      compiler.command,
-      buildCppCompileArgs({
-        compiler,
-        compileFlags,
-        sources: candSources,
-        includeDirs: [path.dirname(candTestFile), path.dirname(stagedTarget), candStageDir],
-        outputExe: testCandExe,
-        objDir: testCandObj,
-      }),
-      { cwd: candStageDir, env: compilerEnv, timeoutMs, signal }
-    );
-    if (candComp.exitCode !== 0) {
+    const ctestCandBuildDir = path.join(tmpDir, '_ctest_cand_build');
+    const candCtest = await runCtestSuite(candStageDir, ctestCandBuildDir);
+    if (!candCtest.ok) {
       return {
         externalTestsPassed: false,
-        detail: `Candidate C++ test '${path.basename(resolvedTestFile)}' failed to compile: ${candComp.stderr.trim()}`,
-      };
-    }
-
-    const candRun = await runProcess(testCandExe, [], { cwd: candStageDir, timeoutMs, signal });
-    if (candRun.exitCode !== 0) {
-      return {
-        externalTestsPassed: false,
-        detail: `Candidate failed C++ test '${path.basename(resolvedTestFile)}' (exit ${candRun.exitCode}).`,
+        detail: `Candidate CMake/CTest ${candCtest.stage} failed: ${candCtest.output}`,
       };
     }
 
     return {
       externalTestsPassed: true,
-      detail: `C++ test '${path.basename(resolvedTestFile)}' passed on both baseline and candidate.`,
+      detail: 'CMake/CTest suite passed on both baseline and candidate builds.',
     };
   }
 
-  const cmakeFile = path.join(rootPath, 'CMakeLists.txt');
-  const existingCtest = path.join(rootPath, 'build', 'CTestTestfile.cmake');
-  if (fs.existsSync(cmakeFile) && fs.existsSync(existingCtest)) {
-    try {
-      const ctestBuildDir = path.join(tmpDir, '_ctest_cand_build');
-      const cfgRes = await runProcess(
-        'cmake',
-        ['-S', candStageDir, '-B', ctestBuildDir],
-        { cwd: candStageDir, env: compilerEnv, timeoutMs, signal }
-      );
-      if (cfgRes.exitCode === 0) {
-        const buildRes = await runProcess(
-          'cmake',
-          ['--build', ctestBuildDir],
-          { cwd: candStageDir, env: compilerEnv, timeoutMs, signal }
-        );
-        if (buildRes.exitCode !== 0) {
-          return {
-            externalTestsPassed: false,
-            detail: `CTest candidate build failed: ${buildRes.stderr.trim() || buildRes.stdout.trim()}`,
-          };
-        }
-        const ctestRes = await runProcess(
-          'ctest',
-          ['--test-dir', ctestBuildDir, '--output-on-failure'],
-          { cwd: candStageDir, timeoutMs, signal }
-        );
-        return {
-          externalTestsPassed: ctestRes.exitCode === 0,
-          detail:
-            ctestRes.exitCode === 0
-              ? 'CTest suite passed on staged candidate build.'
-              : `CTest suite failed (exit ${ctestRes.exitCode}).`,
-        };
-      }
-    } catch {
-      // cmake/ctest unavailable on host
-    }
+  if (standaloneFallbackNote) {
+    return {
+      externalTestsPassed: undefined,
+      detail: standaloneFallbackNote,
+    };
+  }
+
+  if (discovery.standaloneFiles.length > 0 && targetDefinesMain) {
+    return {
+      externalTestsPassed: undefined,
+      detail:
+        'Target C++ file defines main()/BENCHMARK_MAIN(), so standalone C++ tests cannot link directly without duplicate entrypoint errors; extract tested logic into a header/companion source or use CMake/CTest.',
+    };
+  }
+
+  if (discovery.frameworkDependentFiles.length > 0 || discovery.helperFiles.length > 0) {
+    const skipped = [...discovery.frameworkDependentFiles, ...discovery.helperFiles].map((f) =>
+      path.basename(f)
+    );
+    return {
+      externalTestsPassed: undefined,
+      detail: `Skipped non-standalone C++ test/helper file(s) (${skipped.join(', ')}) because no CMake/CTest or framework linkage configuration was available.`,
+    };
   }
 
   return { externalTestsPassed: undefined };
@@ -555,21 +998,20 @@ export async function runCppOptimizationBenchmark(
   const compileCommands = options.toolchain.compileCommandsPath
     ? await parseCompileCommandsJson(options.toolchain.compileCommandsPath, rootPath)
     : [];
-  const ccEntry = compileCommands.find(
-    (cc) => normalizeComparePath(cc.filePath) === normalizeComparePath(entrySafe)
-  );
-  const effectiveFlags =
-    ccEntry && ccEntry.flags.length > 0 ? ccEntry.flags : compileFlags;
   const companionSources = await resolveCompanionCppSources(
     rootPath,
     entrySafe,
     compileCommands
   );
   const origSources = [entrySafe, ...companionSources];
+  const mergedOrig = mergeCompileCommandFlags(compileCommands, origSources, compileFlags);
+  const effectiveFlags = mergedOrig.flags;
   const compilerEnv =
     options.toolchain.compiler.kind === 'cl'
       ? resolveMsvcEnv(options.toolchain.compiler.command)
       : undefined;
+  const runEnv = buildRuntimeExecutionEnv(options.toolchain.googleBenchmark.binDirs, compilerEnv);
+  const execProcess = options.runProcessFn ?? runProcess;
 
   const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'costlens-cpp-bench-'));
   try {
@@ -595,15 +1037,24 @@ export async function runCppOptimizationBenchmark(
     const gbenchIncludeDirs = isGoogleBenchmarkTarget
       ? options.toolchain.googleBenchmark.includeDirs ?? []
       : [];
-    const gbenchLibraryDirs = isGoogleBenchmarkTarget
-      ? options.toolchain.googleBenchmark.libraryDirs ?? []
-      : [];
-    const gbenchLibraries = isGoogleBenchmarkTarget
-      ? options.toolchain.googleBenchmark.libraries ??
-        (process.platform === 'win32' ? ['benchmark', 'shlwapi'] : ['benchmark', 'pthread'])
-      : [];
+    const libraryDirs = Array.from(
+      new Set([
+        ...mergedOrig.libraryDirs,
+        ...(isGoogleBenchmarkTarget ? options.toolchain.googleBenchmark.libraryDirs ?? [] : []),
+      ])
+    );
+    const libraries = Array.from(
+      new Set([
+        ...mergedOrig.libraries,
+        ...(isGoogleBenchmarkTarget
+          ? options.toolchain.googleBenchmark.libraries ??
+            (process.platform === 'win32' ? ['benchmark', 'shlwapi'] : ['benchmark', 'pthread'])
+          : []),
+      ])
+    );
 
-    const origCompile = await runProcess(
+    const origCompileProc = await tryRunProcess(
+      execProcess,
       options.toolchain.compiler.command,
       buildCppCompileArgs({
         compiler: options.toolchain.compiler,
@@ -612,37 +1063,53 @@ export async function runCppOptimizationBenchmark(
         includeDirs: [path.dirname(entrySafe), rootPath, ...gbenchIncludeDirs],
         outputExe: origExe,
         objDir: origObjDir,
-        libraryDirs: gbenchLibraryDirs,
-        libraries: gbenchLibraries,
+        libraryDirs,
+        libraries,
       }),
       { cwd: rootPath, env: compilerEnv, timeoutMs, signal: options.signal }
     );
-    if (origCompile.exitCode !== 0) {
+    if (!origCompileProc.ok) {
       return makeFailure(
         'inconclusive',
-        `Original C++ target failed to compile: ${origCompile.stderr.trim() || origCompile.stdout.trim()}`,
+        `Original C++ compiler launch failed: ${origCompileProc.error}`,
+        options.toolchain.limitations
+      );
+    }
+    if (origCompileProc.result.exitCode !== 0) {
+      return makeFailure(
+        'inconclusive',
+        `Original C++ target failed to compile: ${origCompileProc.result.stderr.trim() || origCompileProc.result.stdout.trim()}`,
         options.toolchain.limitations
       );
     }
 
-    const candCompile = await runProcess(
+    const candCompileFlags = rebaseFlagsForStagedWorkspace(effectiveFlags, rootPath, candStageDir);
+    const candCompileProc = await tryRunProcess(
+      execProcess,
       options.toolchain.compiler.command,
       buildCppCompileArgs({
         compiler: options.toolchain.compiler,
-        compileFlags: effectiveFlags,
+        compileFlags: candCompileFlags,
         sources: candSources,
         includeDirs: [path.dirname(stagedTarget), path.dirname(candEntry), candStageDir, ...gbenchIncludeDirs],
         outputExe: candExe,
         objDir: candObjDir,
-        libraryDirs: gbenchLibraryDirs,
-        libraries: gbenchLibraries,
+        libraryDirs,
+        libraries,
       }),
       { cwd: candStageDir, env: compilerEnv, timeoutMs, signal: options.signal }
     );
-    if (candCompile.exitCode !== 0) {
+    if (!candCompileProc.ok) {
       return makeFailure(
         'failed',
-        `Candidate C++ code failed to compile: ${candCompile.stderr.trim() || candCompile.stdout.trim()}`,
+        `Candidate C++ compiler launch failed: ${candCompileProc.error}`,
+        options.toolchain.limitations
+      );
+    }
+    if (candCompileProc.result.exitCode !== 0) {
+      return makeFailure(
+        'failed',
+        `Candidate C++ code failed to compile: ${candCompileProc.result.stderr.trim() || candCompileProc.result.stdout.trim()}`,
         options.toolchain.limitations
       );
     }
@@ -655,30 +1122,49 @@ export async function runCppOptimizationBenchmark(
         '--benchmark_report_aggregates_only=false',
         ...args,
       ];
-      const origGb = await runProcess(origExe, gbArgs, {
+      const origGbProc = await tryRunProcess(execProcess, origExe, gbArgs, {
         cwd: rootPath,
+        env: runEnv,
         timeoutMs,
         signal: options.signal,
       });
-      const candGb = await runProcess(candExe, gbArgs, {
-        cwd: candStageDir,
-        timeoutMs,
-        signal: options.signal,
-      });
-      if (origGb.exitCode !== 0) {
+      if (!origGbProc.ok) {
         return makeFailure(
           'inconclusive',
-          `Baseline Google Benchmark exited with code ${origGb.exitCode}: ${origGb.stderr.trim()}`,
+          `Baseline Google Benchmark launch failed: ${origGbProc.error}`,
           options.toolchain.limitations
         );
       }
-      if (candGb.exitCode !== 0) {
+      if (origGbProc.result.exitCode !== 0) {
+        return makeFailure(
+          'inconclusive',
+          `Baseline Google Benchmark exited with code ${origGbProc.result.exitCode}: ${origGbProc.result.stderr.trim()}`,
+          options.toolchain.limitations
+        );
+      }
+
+      const candGbProc = await tryRunProcess(execProcess, candExe, gbArgs, {
+        cwd: candStageDir,
+        env: runEnv,
+        timeoutMs,
+        signal: options.signal,
+      });
+      if (!candGbProc.ok) {
         return makeFailure(
           'failed',
-          `Candidate Google Benchmark exited with code ${candGb.exitCode}: ${candGb.stderr.trim()}`,
+          `Candidate Google Benchmark launch failed: ${candGbProc.error}`,
           options.toolchain.limitations
         );
       }
+      if (candGbProc.result.exitCode !== 0) {
+        return makeFailure(
+          'failed',
+          `Candidate Google Benchmark exited with code ${candGbProc.result.exitCode}: ${candGbProc.result.stderr.trim()}`,
+          options.toolchain.limitations
+        );
+      }
+      const origGb = origGbProc.result;
+      const candGb = candGbProc.result;
 
       const extVerification = await runExternalCppVerification({
         rootPath,
@@ -692,8 +1178,11 @@ export async function runCppOptimizationBenchmark(
         toStagedPath,
         tmpDir,
         testFile: options.testFile,
+        toolchain: options.toolchain,
+        compileCommands,
         timeoutMs,
         signal: options.signal,
+        runProcessFn: execProcess,
       });
 
       const gbVerification = verifyGoogleBenchmarkCorrectness({
@@ -749,55 +1238,128 @@ export async function runCppOptimizationBenchmark(
       };
     }
 
-    const origCheck = await runProcess(origExe, args, { cwd: rootPath, timeoutMs, signal: options.signal });
-    const candCheck = await runProcess(candExe, args, { cwd: candStageDir, timeoutMs, signal: options.signal });
-
-    if (origCheck.exitCode !== 0) {
+    const origCheckProc = await tryRunProcess(execProcess, origExe, args, {
+      cwd: rootPath,
+      env: runEnv,
+      timeoutMs,
+      signal: options.signal,
+    });
+    if (!origCheckProc.ok) {
       return makeFailure(
         'inconclusive',
-        `Baseline C++ executable exited with non-zero code ${origCheck.exitCode}.`,
+        `Baseline C++ executable launch failed: ${origCheckProc.error}`,
         options.toolchain.limitations
       );
     }
-    if (candCheck.exitCode !== 0 || candCheck.stdout !== origCheck.stdout) {
+    if (origCheckProc.result.exitCode !== 0) {
+      return makeFailure(
+        'inconclusive',
+        `Baseline C++ executable exited with non-zero code ${origCheckProc.result.exitCode}.`,
+        options.toolchain.limitations
+      );
+    }
+
+    const candCheckProc = await tryRunProcess(execProcess, candExe, args, {
+      cwd: candStageDir,
+      env: runEnv,
+      timeoutMs,
+      signal: options.signal,
+    });
+    if (!candCheckProc.ok) {
       return makeFailure(
         'failed',
-        candCheck.exitCode !== 0
-          ? `Candidate C++ executable failed with exit code ${candCheck.exitCode}.`
+        `Candidate C++ executable launch failed: ${candCheckProc.error}`,
+        options.toolchain.limitations
+      );
+    }
+    if (candCheckProc.result.exitCode !== 0 || candCheckProc.result.stdout !== origCheckProc.result.stdout) {
+      return makeFailure(
+        'failed',
+        candCheckProc.result.exitCode !== 0
+          ? `Candidate C++ executable failed with exit code ${candCheckProc.result.exitCode}.`
           : 'Candidate C++ stdout differed from original executable output.',
+        options.toolchain.limitations
+      );
+    }
+
+    // Subtask: verify external C++ tests safely when present (blocks regressions, clearly discloses stdout-only scope when absent)
+    const extVerification = await runExternalCppVerification({
+      rootPath,
+      candStageDir,
+      targetSafe,
+      stagedTarget,
+      compiler: options.toolchain.compiler,
+      compilerEnv,
+      compileFlags: effectiveFlags,
+      companionSources,
+      toStagedPath,
+      tmpDir,
+      testFile: options.testFile,
+      toolchain: options.toolchain,
+      compileCommands,
+      timeoutMs,
+      signal: options.signal,
+      runProcessFn: execProcess,
+    });
+    if (extVerification.externalTestsPassed === false) {
+      return makeFailure(
+        'failed',
+        extVerification.detail ?? 'Candidate failed external C++ unit test verification.',
         options.toolchain.limitations
       );
     }
 
     const timeOne = async (exePath: string, runCwd: string): Promise<number> => {
       const t0 = process.hrtime.bigint();
-      const res = await runProcess(exePath, args, { cwd: runCwd, timeoutMs, signal: options.signal });
+      const proc = await tryRunProcess(execProcess, exePath, args, {
+        cwd: runCwd,
+        env: runEnv,
+        timeoutMs,
+        signal: options.signal,
+      });
       const ms = Number(process.hrtime.bigint() - t0) / 1_000_000;
-      if (res.exitCode !== 0) {
-        throw new Error(`Executable exited with code ${res.exitCode}`);
+      if (!proc.ok) {
+        throw new Error(proc.error);
+      }
+      if (proc.result.exitCode !== 0) {
+        throw new Error(`Executable exited with code ${proc.result.exitCode}`);
       }
       return ms;
     };
 
-    for (let w = 0; w < warmupRuns; w++) {
-      await timeOne(origExe, rootPath);
-      await timeOne(candExe, candStageDir);
-    }
-
     const origSamples: number[] = [];
     const candSamples: number[] = [];
-    for (let r = 0; r < runs; r++) {
-      if (r % 2 === 0) {
-        origSamples.push(await timeOne(origExe, rootPath));
-        candSamples.push(await timeOne(candExe, candStageDir));
-      } else {
-        candSamples.push(await timeOne(candExe, candStageDir));
-        origSamples.push(await timeOne(origExe, rootPath));
+    try {
+      for (let w = 0; w < warmupRuns; w++) {
+        await timeOne(origExe, rootPath);
+        await timeOne(candExe, candStageDir);
       }
+
+      for (let r = 0; r < runs; r++) {
+        if (r % 2 === 0) {
+          origSamples.push(await timeOne(origExe, rootPath));
+          candSamples.push(await timeOne(candExe, candStageDir));
+        } else {
+          candSamples.push(await timeOne(candExe, candStageDir));
+          origSamples.push(await timeOne(origExe, rootPath));
+        }
+      }
+    } catch (err) {
+      return makeFailure(
+        'inconclusive',
+        `Benchmark timing run interrupted: ${err instanceof Error ? err.message : String(err)}`,
+        options.toolchain.limitations
+      );
     }
 
+    const hasVerifiedExternalTests = extVerification.externalTestsPassed === true;
     const limitations = [
       ...options.toolchain.limitations,
+      ...(!hasVerifiedExternalTests
+        ? [
+            'Stdout-only verification: correctness reflects only matching stdout and exit code 0 for the executed entrypoint inputs; no external C++ tests ran.',
+          ]
+        : []),
       'Wall-clock C++ benchmark timing includes process launch overhead unless compiled with a Google Benchmark target.',
     ];
     const environment: RuntimeEnvironment = {
@@ -819,8 +1381,23 @@ export async function runCppOptimizationBenchmark(
     });
 
     const opt = finding.optimization;
-    const correctnessDetails =
-      `Compiled cleanly (${origSources.length} TU(s), ${effectiveFlags.join(' ')}) and matched baseline stdout & exit code 0.`;
+    const finalCorrectnessStatus: CorrectnessStatus = hasVerifiedExternalTests ? 'passed' : 'inconclusive';
+    const gatedBenchmark: BenchmarkMetrics = hasVerifiedExternalTests
+      ? benchmark
+      : { ...benchmark, speedupFactor: undefined };
+    const correctnessDetails = hasVerifiedExternalTests
+      ? [
+          `Compiled cleanly (${origSources.length} TU(s), ${effectiveFlags.join(' ')}), matched baseline stdout & exit code 0, and passed external C++ tests.`,
+          extVerification.detail,
+        ]
+          .filter(Boolean)
+          .join(' ')
+      : [
+          `Stdout-only check on executed entrypoint (${origSources.length} TU(s), ${effectiveFlags.join(' ')}): matched baseline stdout & exit code 0, but marked INCONCLUSIVE because no external C++ test suite verified untested inputs.`,
+          extVerification.detail,
+        ]
+          .filter(Boolean)
+          .join(' ');
     const entry: BenchmarkComparisonEntry = {
       findingId: finding.id,
       filePath: finding.filePath,
@@ -830,17 +1407,17 @@ export async function runCppOptimizationBenchmark(
       optimizationTitle: opt.title,
       category: opt.category,
       evidenceSource: opt.evidenceSource,
-      correctnessStatus: 'passed',
+      correctnessStatus: finalCorrectnessStatus,
       correctnessDetails,
-      benchmark,
+      benchmark: gatedBenchmark,
     };
 
     return {
       findingId: finding.id,
       candidateCode: prepared.candidateCode,
-      correctnessStatus: 'passed',
+      correctnessStatus: finalCorrectnessStatus,
       correctnessDetails,
-      benchmark,
+      benchmark: gatedBenchmark,
       environment,
       entry,
       limitations,
