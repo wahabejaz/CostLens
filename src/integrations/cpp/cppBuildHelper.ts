@@ -9,6 +9,8 @@ export interface CompileCommandInfo {
   directory: string;
   flags: string[];
   includeFlags: string[];
+  libraryDirs: string[];
+  libraries: string[];
 }
 
 const SKIP_DIRS = new Set([
@@ -41,17 +43,15 @@ const CPP_STAGE_EXTS = new Set([
 function extractCompilerFlagsFromTokens(
   tokens: readonly string[],
   baseDir: string
-): { flags: string[]; includeFlags: string[] } {
+): { flags: string[]; includeFlags: string[]; libraryDirs: string[]; libraries: string[] } {
   const flags: string[] = [];
   const includeFlags: string[] = [];
+  const libraryDirs: string[] = [];
+  const libraries: string[] = [];
 
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
-    if (
-      tok === '-I' ||
-      tok === '/I' ||
-      tok === '-isystem'
-    ) {
+    if (tok === '-I' || tok === '/I' || tok === '-isystem') {
       const next = tokens[i + 1];
       if (next) {
         const resolved = path.isAbsolute(next) ? next : path.resolve(baseDir, next);
@@ -72,12 +72,61 @@ function extractCompilerFlagsFromTokens(
       continue;
     }
 
+    if (tok.startsWith('-isystem') && tok.length > 8) {
+      const rawDir = tok.slice(8);
+      const resolved = path.isAbsolute(rawDir) ? rawDir : path.resolve(baseDir, rawDir);
+      const f = `-I${resolved}`;
+      flags.push(f);
+      includeFlags.push(f);
+      continue;
+    }
+
     if (tok.startsWith('/I') && tok.length > 2) {
       const rawDir = tok.slice(2);
       const resolved = path.isAbsolute(rawDir) ? rawDir : path.resolve(baseDir, rawDir);
       const f = `/I${resolved}`;
       flags.push(f);
       includeFlags.push(f);
+      continue;
+    }
+
+    if (tok === '-L') {
+      const next = tokens[i + 1];
+      if (next) {
+        libraryDirs.push(path.isAbsolute(next) ? next : path.resolve(baseDir, next));
+        i++;
+      }
+      continue;
+    }
+
+    if (tok.startsWith('-L') && tok.length > 2) {
+      const rawDir = tok.slice(2);
+      libraryDirs.push(path.isAbsolute(rawDir) ? rawDir : path.resolve(baseDir, rawDir));
+      continue;
+    }
+
+    if (tok.startsWith('/LIBPATH:') && tok.length > 9) {
+      const rawDir = tok.slice(9);
+      libraryDirs.push(path.isAbsolute(rawDir) ? rawDir : path.resolve(baseDir, rawDir));
+      continue;
+    }
+
+    if (tok === '-l') {
+      const next = tokens[i + 1];
+      if (next) {
+        libraries.push(next);
+        i++;
+      }
+      continue;
+    }
+
+    if (tok.startsWith('-l') && tok.length > 2) {
+      libraries.push(tok.slice(2));
+      continue;
+    }
+
+    if (tok.toLowerCase().endsWith('.lib') && !tok.startsWith('-')) {
+      libraries.push(tok);
       continue;
     }
 
@@ -88,6 +137,7 @@ function extractCompilerFlagsFromTokens(
       tok.startsWith('/D') ||
       /^-O[0-3s]$/.test(tok) ||
       /^\/O[12dxt]$/.test(tok) ||
+      tok === '-pthread' ||
       tok === '-Wall' ||
       tok === '-Wextra' ||
       tok === '-Werror'
@@ -96,7 +146,7 @@ function extractCompilerFlagsFromTokens(
     }
   }
 
-  return { flags, includeFlags };
+  return { flags, includeFlags, libraryDirs, libraries };
 }
 
 /**
@@ -157,12 +207,14 @@ export async function parseCompileCommandsJson(
         ? parseCliArgs(rec.command)
         : [];
 
-    const { flags, includeFlags } = extractCompilerFlagsFromTokens(tokens, baseDir);
+    const { flags, includeFlags, libraryDirs, libraries } = extractCompilerFlagsFromTokens(tokens, baseDir);
     results.push({
       filePath: resolvedFile,
       directory: baseDir,
       flags,
       includeFlags,
+      libraryDirs,
+      libraries,
     });
   }
 
@@ -174,18 +226,155 @@ export function normalizeComparePath(p: string): string {
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
-function stripCppCommentsForScan(text: string): string {
+function stripCppCommentsAndStringsForScan(text: string): string {
   return text
     .replace(/\/\*[\s\S]*?\*\//g, ' ')
-    .replace(/\/\/[^\r\n]*/g, ' ');
+    .replace(/\/\/[^\r\n]*/g, ' ')
+    .replace(/"(?:\\.|[^"\\])*"/g, '""');
 }
 
-function hasMainEntrypoint(text: string): boolean {
-  const stripped = stripCppCommentsForScan(text);
+/**
+ * Returns true if the translation unit defines an executable program or
+ * test/benchmark framework entry point (`main`, `wmain`, `_tmain`, `WinMain`,
+ * `wWinMain`, `BENCHMARK_MAIN`, `CATCH_CONFIG_MAIN`, `DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN`,
+ * `BOOST_TEST_MAIN`, or `TEST_MAIN`).
+ */
+export function hasMainEntrypoint(text: string): boolean {
+  const stripped = stripCppCommentsAndStringsForScan(text);
   return (
-    /\b(?:int|void|auto)\s+(?:main|wmain|_tmain)\s*\(/.test(stripped) ||
-    /\bBENCHMARK_MAIN\s*\(/.test(stripped)
+    /\b(?:int|void|auto)\s+(?:main|wmain|_tmain|WinMain|wWinMain)\s*\(/.test(stripped) ||
+    /\b(?:BENCHMARK_MAIN|TEST_MAIN)\s*\(/.test(stripped) ||
+    /^\s*#\s*define\s+(?:CATCH_CONFIG_MAIN|DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN|BOOST_TEST_MAIN)\b/m.test(
+      stripped
+    )
   );
+}
+
+/**
+ * Returns true if a C++ source contains unit-test or benchmark framework macros
+ * / headers (i.e., an actual test/benchmark translation unit rather than a shared
+ * helper or utility implementation).
+ */
+export function isTestSourceOrFrameworkTu(_filePath: string, text: string): boolean {
+  const stripped = stripCppCommentsAndStringsForScan(text);
+  return (
+    /\b(?:TEST|TEST_F|TEST_P|TYPED_TEST|TEST_CASE|SCENARIO|BOOST_AUTO_TEST_CASE|BENCHMARK)\s*\(/.test(
+      stripped
+    ) ||
+    /#\s*include\s*[<"](?:gtest\/gtest\.h|gmock\/gmock\.h|boost\/test\/|catch2\/|doctest\/)/.test(
+      text
+    )
+  );
+}
+
+/**
+ * Rebases workspace-local `-I` / `/I` flags from `rootPath` to `stageDir`
+ * so staged candidate builds resolve edited headers in `stageDir` first.
+ */
+export function rebaseFlagsForStagedWorkspace(
+  flags: readonly string[],
+  rootPath: string,
+  stageDir: string
+): string[] {
+  const rootResolved = path.resolve(rootPath);
+  return flags.map((flag) => {
+    const prefix = flag.startsWith('/I') ? '/I' : flag.startsWith('-I') ? '-I' : undefined;
+    if (!prefix || flag.length <= 2) {
+      return flag;
+    }
+    const dirPath = flag.slice(2);
+    if (path.isAbsolute(dirPath) && isPathInsideRoot(rootResolved, dirPath)) {
+      const rel = path.relative(rootResolved, dirPath);
+      return `${prefix}${rel ? path.join(stageDir, rel) : stageDir}`;
+    }
+    return flag;
+  });
+}
+
+/**
+ * Collects merged compile flags, library directories, and libraries from
+ * `compile_commands.json` across one or more target source files.
+ */
+export function mergeCompileCommandFlags(
+  compileCommands: readonly CompileCommandInfo[],
+  targetFiles: readonly string[],
+  fallbackFlags: readonly string[]
+): { flags: string[]; libraryDirs: string[]; libraries: string[] } {
+  const byFile = new Map(compileCommands.map((cc) => [normalizeComparePath(cc.filePath), cc]));
+  const flagSet = new Set<string>();
+  const libDirSet = new Set<string>();
+  const libSet = new Set<string>();
+  let matchedAny = false;
+
+  for (const fp of targetFiles) {
+    const entry = byFile.get(normalizeComparePath(fp));
+    if (!entry) {
+      continue;
+    }
+    matchedAny = true;
+    for (const f of entry.flags) {
+      flagSet.add(f);
+    }
+    for (const d of entry.libraryDirs) {
+      libDirSet.add(d);
+    }
+    for (const l of entry.libraries) {
+      libSet.add(l);
+    }
+  }
+
+  return {
+    flags: matchedAny && flagSet.size > 0 ? Array.from(flagSet) : [...fallbackFlags],
+    libraryDirs: Array.from(libDirSet),
+    libraries: Array.from(libSet),
+  };
+}
+
+function prependEnvSearchDirs(
+  env: NodeJS.ProcessEnv,
+  dirs: readonly string[],
+  platform: NodeJS.Platform
+): void {
+  const sep = platform === 'win32' ? ';' : ':';
+  if (platform === 'win32') {
+    const pathKeys = Object.keys(env).filter((k) => k.toUpperCase() === 'PATH');
+    const primaryKey = pathKeys.find((k) => k === 'Path') ?? pathKeys[0] ?? 'PATH';
+    const existingValues = pathKeys
+      .map((k) => env[k])
+      .filter((v): v is string => Boolean(v && v.trim()));
+    for (const k of pathKeys) {
+      if (k !== primaryKey) {
+        delete env[k];
+      }
+    }
+    const existing = existingValues.join(sep);
+    env[primaryKey] = existing ? `${dirs.join(sep)}${sep}${existing}` : dirs.join(sep);
+    return;
+  }
+
+  const existingPath = env.PATH;
+  env.PATH = existingPath ? `${dirs.join(sep)}${sep}${existingPath}` : dirs.join(sep);
+  const existingLd = env.LD_LIBRARY_PATH;
+  env.LD_LIBRARY_PATH = existingLd ? `${dirs.join(':')}:${existingLd}` : dirs.join(':');
+}
+
+/**
+ * Builds an environment with dynamic library `binDirs` prepended to `PATH`
+ * without creating duplicate `Path`/`PATH` keys on Windows, while preserving
+ * `LD_LIBRARY_PATH` and unrelated variables on POSIX.
+ */
+export function buildRuntimeExecutionEnv(
+  binDirs?: readonly string[],
+  baseEnv?: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform
+): NodeJS.ProcessEnv | undefined {
+  const cleanDirs = Array.from(new Set((binDirs ?? []).map((d) => d.trim()).filter(Boolean)));
+  if (cleanDirs.length === 0) {
+    return baseEnv;
+  }
+  const env: NodeJS.ProcessEnv = { ...(baseEnv ?? process.env) };
+  prependEnvSearchDirs(env, cleanDirs, platform);
+  return env;
 }
 
 /**
@@ -245,9 +434,19 @@ export async function resolveCompanionCppSources(
   for (const filePath of candidates) {
     try {
       const text = await fs.promises.readFile(filePath, 'utf8');
-      if (!hasMainEntrypoint(text)) {
-        companions.push(filePath);
+      if (hasMainEntrypoint(text)) {
+        continue;
       }
+      const rel = path.relative(rootResolved, filePath).replace(/\\/g, '/').toLowerCase();
+      const inTestDir = /(?:^|\/)(?:test|tests)\//.test(rel);
+      if (!entryInTestDir && inTestDir) {
+        continue;
+      }
+      // Exclude test executables & framework test files, while keeping shared non-main helpers in test/
+      if (isTestSourceOrFrameworkTu(filePath, text)) {
+        continue;
+      }
+      companions.push(filePath);
     } catch {
       // Ignore unreadable companion source
     }
@@ -290,7 +489,11 @@ export async function stageCppWorkspaceCopy(
       }
       if (ent.isFile()) {
         const ext = path.extname(ent.name).toLowerCase();
-        if (CPP_STAGE_EXTS.has(ext)) {
+        if (
+          CPP_STAGE_EXTS.has(ext) ||
+          ext === '.cmake' ||
+          ent.name.toLowerCase() === 'cmakelists.txt'
+        ) {
           const rel = path.relative(rootResolved, srcPath);
           const dst = path.join(tmpDir, rel);
           await fs.promises.mkdir(path.dirname(dst), { recursive: true });
@@ -389,7 +592,7 @@ export function resolveMsvcEnv(clCommand: string): NodeJS.ProcessEnv {
   if (libDirs.length > 0) {
     env.LIB = env.LIB ? `${libDirs.join(';')};${env.LIB}` : libDirs.join(';');
   }
-  env.PATH = `${binDir};${env.PATH ?? ''}`;
+  prependEnvSearchDirs(env, [binDir], 'win32');
 
   return env;
 }

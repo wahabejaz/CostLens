@@ -6,6 +6,8 @@ import {
   benchmarkOptimizationBatch,
 } from '../../src/benchmarking/benchmarkRunner';
 import {
+  classifyCppTestCandidate,
+  discoverCppTestCandidates,
   parseGoogleBenchmarkJson,
   runCppOptimizationBenchmark,
   runExternalCppVerification,
@@ -14,6 +16,7 @@ import {
 import {
   detectCppToolchain,
   detectPythonToolchain,
+  discoverCmakeToolchainFile,
   discoverGoogleBenchmarkInstall,
 } from '../../src/integrations/toolManager';
 import { mergeStaticAnalyses, normalizeCppStaticAnalysis } from '../../src/core/costModel';
@@ -25,7 +28,11 @@ import {
 } from '../../src/core/optimizationEngine';
 import {
   buildCppCompileArgs,
+  buildRuntimeExecutionEnv,
+  hasMainEntrypoint,
+  mergeCompileCommandFlags,
   parseCompileCommandsJson,
+  rebaseFlagsForStagedWorkspace,
   resolveCompanionCppSources,
   resolveMsvcEnv,
   stageCppWorkspaceCopy,
@@ -571,7 +578,9 @@ describe('Phase 6 — C++ Integration (Static Analysis, Callgrind, Optimizations
           warmupRuns: 1,
         });
 
-        assert.strictEqual(benchRes.correctnessStatus, 'passed', benchRes.correctnessDetails);
+        assert.strictEqual(benchRes.correctnessStatus, 'inconclusive', benchRes.correctnessDetails);
+        assert.ok(benchRes.correctnessDetails.includes('Stdout-only check'));
+        assert.strictEqual(benchRes.benchmark?.speedupFactor, undefined);
         assert.ok(benchRes.candidateCode?.includes("'\\n'"));
         assert.ok(!benchRes.candidateCode?.includes('std::endl'));
         assert.ok(benchRes.benchmark);
@@ -891,6 +900,807 @@ describe('Phase 6 — C++ Integration (Static Analysis, Callgrind, Optimizations
         });
         assert.strictEqual(cppBatch.summary.passedCount, 1);
       }
+    } finally {
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('distinguishes standalone, framework-dependent, helper, and .cc/.cxx test files safely', async () => {
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'costlens-cpp-disc-'));
+    try {
+      const testsDir = path.join(tmpRoot, 'tests');
+      await fs.promises.mkdir(testsDir, { recursive: true });
+
+      const standaloneCc = path.join(testsDir, 'math_test.cc');
+      const standaloneCxx = path.join(testsDir, 'test_algo.cxx');
+      const helperCpp = path.join(testsDir, 'test_helper.cpp');
+      const gtestCpp = path.join(testsDir, 'unit_test.cpp');
+      const catchMainCpp = path.join(testsDir, 'catch_runner.cpp');
+      const stringMainCpp = path.join(tmpRoot, 'string_only_main.cpp');
+      const entryInTest = path.join(testsDir, 'bench_driver.cpp');
+
+      await fs.promises.writeFile(
+        standaloneCc,
+        '#include <cassert>\nint main() { assert(1 + 1 == 2); return 0; }\n',
+        'utf8'
+      );
+      await fs.promises.writeFile(
+        standaloneCxx,
+        '#include <cassert>\nint main() { return 0; }\n',
+        'utf8'
+      );
+      await fs.promises.writeFile(
+        helperCpp,
+        'int make_fixture_value() { return 7; }\n',
+        'utf8'
+      );
+      await fs.promises.writeFile(
+        gtestCpp,
+        '#include <gtest/gtest.h>\nTEST(Suite, Case) { EXPECT_EQ(1, 1); }\n',
+        'utf8'
+      );
+      await fs.promises.writeFile(
+        catchMainCpp,
+        '#define CATCH_CONFIG_MAIN\n#include "catch.hpp"\n',
+        'utf8'
+      );
+      await fs.promises.writeFile(
+        stringMainCpp,
+        'const char* snippet() { return "int main() { return 0; }"; }\n',
+        'utf8'
+      );
+      await fs.promises.writeFile(
+        entryInTest,
+        'int main() { return 0; }\n',
+        'utf8'
+      );
+
+      assert.strictEqual(hasMainEntrypoint('#define CATCH_CONFIG_MAIN\n'), true);
+      assert.strictEqual(hasMainEntrypoint('#define BOOST_TEST_MAIN\n'), true);
+      assert.strictEqual(hasMainEntrypoint('#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN\n'), true);
+      assert.strictEqual(hasMainEntrypoint('int WinMain() { return 0; }\n'), true);
+      assert.strictEqual(
+        hasMainEntrypoint('const char* s = "int main() { return 0; }";'),
+        false
+      );
+
+      assert.strictEqual(
+        classifyCppTestCandidate(standaloneCc, 'int main() { return 0; }').kind,
+        'standalone'
+      );
+      assert.strictEqual(
+        classifyCppTestCandidate(gtestCpp, '#include <gtest/gtest.h>\nTEST(A, B) {}').kind,
+        'framework-dependent'
+      );
+      assert.strictEqual(
+        classifyCppTestCandidate(helperCpp, 'int helper() { return 1; }').kind,
+        'helper'
+      );
+
+      const discovered = await discoverCppTestCandidates(tmpRoot);
+      assert.deepStrictEqual(
+        discovered.standaloneFiles.map((f) => path.basename(f)),
+        ['math_test.cc', 'test_algo.cxx']
+      );
+      assert.deepStrictEqual(
+        discovered.frameworkDependentFiles.map((f) => path.basename(f)),
+        ['unit_test.cpp']
+      );
+      assert.deepStrictEqual(
+        discovered.helperFiles.map((f) => path.basename(f)),
+        ['test_helper.cpp']
+      );
+
+      // Even when entry is inside tests/, companion resolution excludes CATCH_CONFIG_MAIN and sibling test files
+      const companions = await resolveCompanionCppSources(tmpRoot, entryInTest);
+      assert.ok(companions.some((p) => p.endsWith('string_only_main.cpp')));
+      assert.ok(!companions.some((p) => p.endsWith('catch_runner.cpp')));
+      assert.ok(!companions.some((p) => p.endsWith('unit_test.cpp')));
+      assert.ok(!companions.some((p) => p.endsWith('math_test.cc')));
+    } finally {
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves compile_commands libs, rebases staged includes, and enforces mocked external C++/CMake semantics', async () => {
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'costlens-cpp-mock-'));
+    try {
+      const incDir = path.join(tmpRoot, 'include');
+      const testsDir = path.join(tmpRoot, 'tests');
+      const vcpkgBin = path.join(tmpRoot, 'vcpkg_installed', 'x64-windows', 'bin');
+      const vcpkgLib = path.join(tmpRoot, 'vcpkg_installed', 'x64-windows', 'lib');
+      const vcpkgInc = path.join(tmpRoot, 'vcpkg_installed', 'x64-windows', 'include', 'benchmark');
+      await fs.promises.mkdir(incDir, { recursive: true });
+      await fs.promises.mkdir(testsDir, { recursive: true });
+      await fs.promises.mkdir(vcpkgBin, { recursive: true });
+      await fs.promises.mkdir(vcpkgLib, { recursive: true });
+      await fs.promises.mkdir(vcpkgInc, { recursive: true });
+      await fs.promises.writeFile(path.join(vcpkgInc, 'benchmark.h'), '// mock', 'utf8');
+
+      const vcpkgRoot = path.join(tmpRoot, 'vcpkg');
+      const vcpkgCmake = path.join(vcpkgRoot, 'scripts', 'buildsystems', 'vcpkg.cmake');
+      await fs.promises.mkdir(path.dirname(vcpkgCmake), { recursive: true });
+      await fs.promises.writeFile(vcpkgCmake, '# mock vcpkg toolchain', 'utf8');
+
+      const helperCpp = path.join(tmpRoot, 'helper.cpp');
+      const helperTestCpp = path.join(testsDir, 'helper_test.cxx');
+      const headerH = path.join(incDir, 'calc.hpp');
+      await fs.promises.writeFile(headerH, '#pragma once\nint fast_calc(int n);\n', 'utf8');
+      await fs.promises.writeFile(helperCpp, '#include "calc.hpp"\nint fast_calc(int n) { return n * 2; }\n', 'utf8');
+      await fs.promises.writeFile(
+        helperTestCpp,
+        '#include <benchmark/benchmark.h>\n#include "calc.hpp"\nint main() { return fast_calc(2) == 4 ? 0 : 1; }\n',
+        'utf8'
+      );
+
+      const ccPath = path.join(tmpRoot, 'compile_commands.json');
+      await fs.promises.writeFile(
+        ccPath,
+        JSON.stringify([
+          {
+            directory: tmpRoot,
+            file: 'helper.cpp',
+            arguments: ['g++', '-O2', '-Iinclude', '-Ldeps/lib', '-lmylib', '-c', 'helper.cpp'],
+          },
+          {
+            directory: tmpRoot,
+            file: 'tests/helper_test.cxx',
+            arguments: ['cl.exe', '/Iinclude', `/LIBPATH:${vcpkgLib}`, 'gtest_extra.lib', 'tests/helper_test.cxx'],
+          },
+        ]),
+        'utf8'
+      );
+
+      const parsedCc = await parseCompileCommandsJson(ccPath, tmpRoot);
+      const merged = mergeCompileCommandFlags(parsedCc, [helperCpp, helperTestCpp], ['-O2']);
+      assert.ok(merged.libraryDirs.some((d) => d.endsWith(path.join('deps', 'lib'))));
+      assert.ok(merged.libraryDirs.some((d) => path.resolve(d) === path.resolve(vcpkgLib)));
+      assert.ok(merged.libraries.includes('mylib'));
+      assert.ok(merged.libraries.includes('gtest_extra.lib'));
+
+      const stageDir = path.join(tmpRoot, '_stage_check');
+      const rebased = rebaseFlagsForStagedWorkspace(merged.flags, tmpRoot, stageDir);
+      assert.ok(rebased.some((f) => f === `-I${path.join(stageDir, 'include')}`));
+      assert.ok(rebased.some((f) => f === `/I${path.join(stageDir, 'include')}`));
+
+      const gbInstall = discoverGoogleBenchmarkInstall({
+        rootPath: tmpRoot,
+        platform: 'win32',
+        env: { VCPKG_ROOT: vcpkgRoot },
+      });
+      assert.strictEqual(gbInstall.found, true);
+      assert.ok(gbInstall.binDirs.some((d) => path.resolve(d) === path.resolve(vcpkgBin)));
+      assert.strictEqual(
+        path.resolve(discoverCmakeToolchainFile({ rootPath: tmpRoot, env: { VCPKG_ROOT: vcpkgRoot } }) ?? ''),
+        path.resolve(vcpkgCmake)
+      );
+
+      await fs.promises.mkdir(stageDir, { recursive: true });
+      const staged = await stageCppWorkspaceCopy(
+        tmpRoot,
+        stageDir,
+        helperCpp,
+        '#include "calc.hpp"\nint fast_calc(int n) { return n << 1; }\n'
+      );
+
+      // 1. Mocked standalone test verification checks libraryDirs, libraries, rebased -I, and binDirs PATH
+      const capturedCalls: Array<{ cmd: string; args: string[]; pathEnv?: string }> = [];
+      const mockToolchain = {
+        compiler: { kind: 'g++' as const, command: 'g++', displayPath: 'g++', version: '13.2.0' },
+        clangAst: { available: false },
+        clangTidy: { available: false },
+        callgrind: { available: false },
+        googleBenchmark: {
+          available: true,
+          command: gbInstall.prefix,
+          version: 'header-detected',
+          includeDirs: gbInstall.includeDirs,
+          libraryDirs: gbInstall.libraryDirs,
+          binDirs: gbInstall.binDirs,
+          libraries: ['benchmark', 'pthread'],
+          cmakePrefixPath: gbInstall.prefix,
+        },
+        compileCommandsPath: ccPath,
+        cmakeToolchainFile: vcpkgCmake,
+        limitations: [],
+      };
+
+      const runExt = (candExit: number, origExit = 0) =>
+        runExternalCppVerification({
+          rootPath: tmpRoot,
+          candStageDir: stageDir,
+          targetSafe: helperCpp,
+          stagedTarget: staged.stagedTarget,
+          compiler: mockToolchain.compiler,
+          compileFlags: ['-O2', '-std=c++17'],
+          companionSources: [],
+          toStagedPath: staged.toStagedPath,
+          tmpDir: tmpRoot,
+          toolchain: mockToolchain,
+          compileCommands: parsedCc,
+          timeoutMs: 5000,
+          runProcessFn: async (cmd, args, opts) => {
+            capturedCalls.push({ cmd, args: [...args], pathEnv: opts?.env?.PATH });
+            const isCandRun = path.basename(cmd).startsWith('test_cand_');
+            const isOrigRun = path.basename(cmd).startsWith('test_orig_');
+            return {
+              exitCode: isCandRun ? candExit : isOrigRun ? origExit : 0,
+              stdout: '',
+              stderr: isCandRun && candExit !== 0 ? 'assertion failed' : '',
+              timedOut: false,
+              cancelled: false,
+              truncated: false,
+              durationMs: 1,
+            };
+          },
+        });
+
+      const passRes = await runExt(0, 0);
+      assert.strictEqual(passRes.externalTestsPassed, true);
+      const origCompCall = capturedCalls.find((c) => c.cmd === 'g++' && c.args.some((a) => a.includes('test_orig_0')));
+      const candCompCall = capturedCalls.find((c) => c.cmd === 'g++' && c.args.some((a) => a.includes('test_cand_0')));
+      const runCall = capturedCalls.find((c) => path.basename(c.cmd).startsWith('test_orig_0'));
+      assert.ok(origCompCall && origCompCall.args.includes(`-I${path.join(tmpRoot, 'include')}`));
+      assert.ok(origCompCall.args.includes('-lmylib'));
+      assert.ok(origCompCall.args.includes('-lbenchmark'));
+      assert.ok(candCompCall && candCompCall.args.includes(`-I${path.join(stageDir, 'include')}`));
+      assert.ok(!candCompCall.args.includes(`-I${path.join(tmpRoot, 'include')}`));
+      assert.ok(runCall?.pathEnv?.includes(vcpkgBin));
+
+      assert.strictEqual((await runExt(1, 0)).externalTestsPassed, false);
+      assert.strictEqual((await runExt(0, 1)).externalTestsPassed, undefined);
+
+      // 2. Main-defining target cannot link directly with standalone tests -> conservative inconclusive
+      const mainTargetCpp = path.join(tmpRoot, 'main_only.cpp');
+      const mainTargetSource = 'int main() { return 0; }\n';
+      await fs.promises.writeFile(mainTargetCpp, mainTargetSource, 'utf8');
+      const stagedMain = await stageCppWorkspaceCopy(tmpRoot, stageDir, mainTargetCpp, mainTargetSource);
+      const mainGuardRes = await runExternalCppVerification({
+        rootPath: tmpRoot,
+        candStageDir: stageDir,
+        targetSafe: mainTargetCpp,
+        stagedTarget: stagedMain.stagedTarget,
+        compiler: mockToolchain.compiler,
+        compileFlags: ['-O2'],
+        companionSources: [],
+        toStagedPath: stagedMain.toStagedPath,
+        tmpDir: tmpRoot,
+        toolchain: mockToolchain,
+        compileCommands: [],
+        timeoutMs: 5000,
+        runProcessFn: async () => {
+          throw new Error('Should not compile standalone test against main()-defining target');
+        },
+      });
+      assert.strictEqual(mainGuardRes.externalTestsPassed, undefined);
+      assert.ok(mainGuardRes.detail?.includes('main()/BENCHMARK_MAIN()'));
+
+      // 3. CMake/CTest path: forwards toolchain/prefix, checks baseline first, surfaces configure failures
+      const cmakeRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'costlens-cpp-cmake-'));
+      try {
+        const cmakeStage = path.join(cmakeRoot, '_stage');
+        const cmakeTarget = path.join(cmakeRoot, 'lib.cpp');
+        await fs.promises.writeFile(path.join(cmakeRoot, 'CMakeLists.txt'), 'enable_testing()\nadd_test(NAME t COMMAND t)\n', 'utf8');
+        await fs.promises.writeFile(cmakeTarget, 'int fn() { return 1; }\n', 'utf8');
+        const stagedCmake = await stageCppWorkspaceCopy(cmakeRoot, cmakeStage, cmakeTarget, 'int fn() { return 2; }\n');
+
+        const cmakeCalls: Array<{ cmd: string; args: string[] }> = [];
+        const runMockCmake = (mode: 'cfg-fail' | 'orig-test-fail' | 'cand-test-fail' | 'both-pass') => {
+          let isSecondCtest = false;
+          return runExternalCppVerification({
+            rootPath: cmakeRoot,
+            candStageDir: cmakeStage,
+            targetSafe: cmakeTarget,
+            stagedTarget: stagedCmake.stagedTarget,
+            compiler: mockToolchain.compiler,
+            compileFlags: ['-O2'],
+            companionSources: [],
+            toStagedPath: stagedCmake.toStagedPath,
+            tmpDir: cmakeRoot,
+            toolchain: mockToolchain,
+            timeoutMs: 5000,
+            runProcessFn: async (cmd, args) => {
+              cmakeCalls.push({ cmd, args: [...args] });
+              if (cmd === 'cmake' && args[0] === '-S' && mode === 'cfg-fail') {
+                return { exitCode: 1, stdout: '', stderr: 'Missing GTest package', timedOut: false, cancelled: false, truncated: false, durationMs: 1 };
+              }
+              if (cmd === 'ctest') {
+                const second = isSecondCtest;
+                isSecondCtest = true;
+                if (!second && mode === 'orig-test-fail') {
+                  return { exitCode: 8, stdout: '', stderr: 'baseline test failed', timedOut: false, cancelled: false, truncated: false, durationMs: 1 };
+                }
+                if (second && mode === 'cand-test-fail') {
+                  return { exitCode: 8, stdout: '', stderr: 'candidate test failed', timedOut: false, cancelled: false, truncated: false, durationMs: 1 };
+                }
+              }
+              return { exitCode: 0, stdout: '', stderr: '', timedOut: false, cancelled: false, truncated: false, durationMs: 1 };
+            },
+          });
+        };
+
+        const cfgFail = await runMockCmake('cfg-fail');
+        assert.strictEqual(cfgFail.externalTestsPassed, undefined);
+        assert.ok(cfgFail.detail?.includes('Missing GTest package'));
+        assert.ok(cmakeCalls[0].args.includes(`-DCMAKE_TOOLCHAIN_FILE=${vcpkgCmake}`));
+        assert.ok(cmakeCalls[0].args.some((a) => a.startsWith('-DCMAKE_PREFIX_PATH=')));
+        assert.ok(cmakeCalls[0].args.includes('-DCMAKE_CXX_COMPILER=g++'));
+
+        assert.strictEqual((await runMockCmake('orig-test-fail')).externalTestsPassed, undefined);
+        assert.strictEqual((await runMockCmake('cand-test-fail')).externalTestsPassed, false);
+        assert.strictEqual((await runMockCmake('both-pass')).externalTestsPassed, true);
+
+        // 4. Standard non-Google-Benchmark C++ path blocks regression when external test fails & suppresses speedup
+        const stdEntry = path.join(cmakeRoot, 'main_std.cpp');
+        await fs.promises.writeFile(stdEntry, '#include <iostream>\nint fn();\nint main(){ std::cout << 42; return 0; }\n', 'utf8');
+        const stdFinding: CostFinding = {
+          id: 'std-cpp-ext-1',
+          language: 'cpp',
+          filePath: cmakeTarget,
+          relativePath: 'lib.cpp',
+          functionName: 'fn',
+          range: { start: { line: 1, column: 1 }, end: { line: 1, column: 24 } },
+          category: 'other',
+          severity: 'medium',
+          sourceTool: 'cpp-structural',
+          title: 'Optimize fn',
+          explanation: 'Test finding',
+          rationale: 'Test rationale',
+          suggestedImprovement: 'Return 2',
+          optimization: {
+            ruleId: 'cpp-test-rule',
+            title: 'Return 2',
+            strategyTitle: 'Return 2',
+            category: 'algorithmic',
+            transformationKind: 'code-transformation',
+            rationale: 'Mock opt',
+            explanation: 'Mock opt',
+            priorityScore: 50,
+            confidence: 'high',
+            evidenceSource: 'static-estimate',
+            assumptions: [],
+            behaviorPreservationNotes: [],
+            edgeCaseWarnings: [],
+            correctnessStatus: 'unverified',
+            editPreview: {
+              filePath: cmakeTarget,
+              targetRange: { start: { line: 1, column: 1 }, end: { line: 1, column: 24 } },
+              originalSnippet: 'int fn() { return 1; }',
+              suggestedSnippet: 'int fn() { return 2; }',
+              isSafeAutoApply: true,
+            },
+          },
+        };
+        let ctestPassIndex = 0;
+        const stdFailBench = await runCppOptimizationBenchmark({
+          rootPath: cmakeRoot,
+          finding: stdFinding,
+          toolchain: mockToolchain,
+          entryFile: stdEntry,
+          runs: 1,
+          warmupRuns: 0,
+          runProcessFn: async (cmd) => {
+            if (cmd === 'ctest') {
+              const idx = ctestPassIndex++;
+              return { exitCode: idx === 0 ? 0 : 1, stdout: '', stderr: idx === 0 ? '' : 'ctest regression', timedOut: false, cancelled: false, truncated: false, durationMs: 1 };
+            }
+            return { exitCode: 0, stdout: '42', stderr: '', timedOut: false, cancelled: false, truncated: false, durationMs: 1 };
+          },
+        });
+        assert.strictEqual(stdFailBench.correctnessStatus, 'failed');
+        assert.strictEqual(stdFailBench.benchmark, undefined);
+      } finally {
+        await fs.promises.rm(cmakeRoot, { recursive: true, force: true });
+      }
+    } finally {
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('remediates Findings 1-5: framework fallback, stdout-only disclosure, Windows Path/POSIX env, multi-config CMake/spawn errors, and shared test helpers', async () => {
+    // Finding 3: Mixed-case Windows Path & POSIX PATH/LD_LIBRARY_PATH preservation without duplicate keys
+    const winEnv = buildRuntimeExecutionEnv(
+      ['C:\\vcpkg\\installed\\x64-windows\\bin'],
+      { Path: 'C:\\Windows\\System32;C:\\Tools', OTHER_VAR: 'preserved' },
+      'win32'
+    );
+    assert.ok(winEnv);
+    assert.strictEqual(winEnv.OTHER_VAR, 'preserved');
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(winEnv, 'PATH'), false);
+    assert.strictEqual(winEnv.Path, 'C:\\vcpkg\\installed\\x64-windows\\bin;C:\\Windows\\System32;C:\\Tools');
+
+    const posixEnv = buildRuntimeExecutionEnv(
+      ['/opt/gb/bin'],
+      { PATH: '/usr/bin:/bin', LD_LIBRARY_PATH: '/usr/lib', KEEP_ME: '1' },
+      'linux'
+    );
+    assert.ok(posixEnv);
+    assert.strictEqual(posixEnv.KEEP_ME, '1');
+    assert.strictEqual(posixEnv.PATH, '/opt/gb/bin:/usr/bin:/bin');
+    assert.strictEqual(posixEnv.LD_LIBRARY_PATH, '/opt/gb/bin:/usr/lib');
+
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'costlens-cpp-remed-'));
+    try {
+      const testsDir = path.join(tmpRoot, 'tests');
+      await fs.promises.mkdir(testsDir, { recursive: true });
+
+      const targetLibCpp = path.join(tmpRoot, 'ops.cpp');
+      const helperInTestsCpp = path.join(testsDir, 'test_helper.cpp');
+      const gtestWithIncludeOnly = path.join(testsDir, 'gtest_suite.cpp');
+      const standaloneA = path.join(testsDir, 'test_alpha.cpp');
+      const standaloneB = path.join(testsDir, 'test_beta.cxx');
+      const conflictingMain = path.join(testsDir, 'other_runner.cpp');
+
+      await fs.promises.writeFile(targetLibCpp, 'int mul2(int x) { return x * 2; }\n', 'utf8');
+      await fs.promises.writeFile(helperInTestsCpp, 'int shared_fixture_val() { return 5; }\n', 'utf8');
+      await fs.promises.writeFile(
+        gtestWithIncludeOnly,
+        '#include <gtest/gtest.h>\nint main(int argc, char** argv) { return argc; }\n',
+        'utf8'
+      );
+      await fs.promises.writeFile(conflictingMain, '#define CATCH_CONFIG_MAIN\n', 'utf8');
+
+      // Finding 1A: External framework tests classify as framework-dependent regardless of compile_commands.json
+      const ccIncludeOnly = [
+        {
+          filePath: gtestWithIncludeOnly,
+          directory: tmpRoot,
+          flags: ['-O2', `-I${path.join(tmpRoot, 'include')}`],
+          includeFlags: [`-I${path.join(tmpRoot, 'include')}`],
+          libraryDirs: [],
+          libraries: [],
+        },
+      ];
+      assert.strictEqual(
+        classifyCppTestCandidate(
+          gtestWithIncludeOnly,
+          '#include <gtest/gtest.h>\nint main() { return 0; }\n',
+          ccIncludeOnly
+        ).kind,
+        'framework-dependent'
+      );
+      const ccWithLibs = [
+        {
+          filePath: gtestWithIncludeOnly,
+          directory: tmpRoot,
+          flags: ['-O2', `-I${path.join(tmpRoot, 'include')}`],
+          includeFlags: [`-I${path.join(tmpRoot, 'include')}`],
+          libraryDirs: [],
+          libraries: ['gtest'],
+        },
+      ];
+      assert.strictEqual(
+        classifyCppTestCandidate(
+          gtestWithIncludeOnly,
+          '#include <gtest/gtest.h>\nint main() { return 0; }\n',
+          ccWithLibs
+        ).kind,
+        'framework-dependent'
+      );
+
+      // Framework-dependent test ONLY + CMakeLists.txt => routes cleanly through CMake/CTest fallback
+      await fs.promises.writeFile(
+        path.join(tmpRoot, 'CMakeLists.txt'),
+        'enable_testing()\nadd_test(NAME gtest_suite COMMAND gtest_suite)\n',
+        'utf8'
+      );
+      const stageFwCmake = path.join(tmpRoot, '_stage_fw_cmake');
+      const stagedFw = await stageCppWorkspaceCopy(
+        tmpRoot,
+        stageFwCmake,
+        targetLibCpp,
+        'int mul2(int x) { return x << 1; }\n'
+      );
+      const fwCommands: string[] = [];
+      const fwCmakePass = await runExternalCppVerification({
+        rootPath: tmpRoot,
+        candStageDir: stageFwCmake,
+        targetSafe: targetLibCpp,
+        stagedTarget: stagedFw.stagedTarget,
+        compiler: { kind: 'g++', command: 'g++', displayPath: 'g++', version: '13.2.0' },
+        compileFlags: ['-O2'],
+        companionSources: [],
+        toStagedPath: stagedFw.toStagedPath,
+        tmpDir: tmpRoot,
+        compileCommands: ccIncludeOnly,
+        timeoutMs: 5000,
+        runProcessFn: async (cmd, args) => {
+          fwCommands.push(`${cmd} ${args.join(' ')}`);
+          return { exitCode: 0, stdout: '', stderr: '', timedOut: false, cancelled: false, truncated: false, durationMs: 1 };
+        },
+      });
+      assert.strictEqual(fwCmakePass.externalTestsPassed, true);
+      assert.ok(fwCommands.some((c) => c.startsWith('cmake -S ')));
+      assert.ok(fwCommands.some((c) => c.startsWith('ctest ')));
+      assert.ok(!fwCommands.some((c) => c.startsWith('g++ ')));
+
+      // Finding 5: Shared helper inside tests/ IS included when compiling test driver, while test/main files are excluded
+      const driverCompanions = await resolveCompanionCppSources(tmpRoot, standaloneA);
+      assert.ok(driverCompanions.some((p) => path.resolve(p) === path.resolve(helperInTestsCpp)));
+      assert.ok(!driverCompanions.some((p) => path.resolve(p) === path.resolve(conflictingMain)));
+
+      // Finding 1B: Standalone direct compile fails + CMakeLists.txt exists => falls back cleanly to CMake/CTest
+      await fs.promises.writeFile(
+        standaloneA,
+        'int shared_fixture_val(); int mul2(int); int main() { return (mul2(shared_fixture_val()) == 10) ? 0 : 1; }\n',
+        'utf8'
+      );
+      await fs.promises.writeFile(
+        path.join(tmpRoot, 'CMakeLists.txt'),
+        'enable_testing()\nadd_test(NAME alpha COMMAND alpha)\n',
+        'utf8'
+      );
+      const stageFallback = path.join(tmpRoot, '_stage_fb');
+      const stagedFb = await stageCppWorkspaceCopy(
+        tmpRoot,
+        stageFallback,
+        targetLibCpp,
+        'int mul2(int x) { return x << 1; }\n'
+      );
+
+      const msvcToolchain = {
+        compiler: { kind: 'cl' as const, command: 'cl.exe', displayPath: 'cl.exe', version: '19.44' },
+        clangAst: { available: false },
+        clangTidy: { available: false },
+        callgrind: { available: false },
+        googleBenchmark: { available: false },
+        limitations: [],
+      };
+
+      // When direct standalone baseline compile fails and CMakeLists.txt exists, falls back to CMake (and uses MSVC --config / -C)
+      const fbCalls: Array<{ cmd: string; args: string[] }> = [];
+      const fbPass = await runExternalCppVerification({
+        rootPath: tmpRoot,
+        candStageDir: stageFallback,
+        targetSafe: targetLibCpp,
+        stagedTarget: stagedFb.stagedTarget,
+        compiler: msvcToolchain.compiler,
+        compileFlags: ['-O2', '-std=c++17'],
+        companionSources: [],
+        toStagedPath: stagedFb.toStagedPath,
+        tmpDir: tmpRoot,
+        toolchain: msvcToolchain,
+        timeoutMs: 5000,
+        runProcessFn: async (cmd, args) => {
+          fbCalls.push({ cmd, args: [...args] });
+          if (cmd === 'cl.exe') {
+            return { exitCode: 2, stdout: '', stderr: 'fatal error C1083: external header not found', timedOut: false, cancelled: false, truncated: false, durationMs: 1 };
+          }
+          return { exitCode: 0, stdout: '', stderr: '', timedOut: false, cancelled: false, truncated: false, durationMs: 1 };
+        },
+      });
+      assert.strictEqual(fbPass.externalTestsPassed, true);
+      // Finding 4: MSVC multi-config CMake build + ctest receive --config Release and -C Release
+      assert.ok(fbCalls.some((c) => c.cmd === 'cmake' && c.args.includes('--build') && c.args.includes('--config') && c.args.includes('Release')));
+      assert.ok(fbCalls.some((c) => c.cmd === 'ctest' && c.args.includes('-C') && c.args.includes('Release')));
+      // Finding 5: standalone test compilation included shared tests/test_helper.cpp
+      const clCall = fbCalls.find((c) => c.cmd === 'cl.exe');
+      assert.ok(clCall && clCall.args.some((a) => path.resolve(a) === path.resolve(helperInTestsCpp)));
+
+      // When NO CMakeLists.txt exists and framework/compile fails, returns conservative inconclusive
+      const noCmakeRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'costlens-cpp-nocmake-'));
+      try {
+        await fs.promises.mkdir(path.join(noCmakeRoot, 'tests'), { recursive: true });
+        const ncTarget = path.join(noCmakeRoot, 'ops.cpp');
+        const ncGtest = path.join(noCmakeRoot, 'tests', 'gtest_only_test.cpp');
+        await fs.promises.writeFile(ncTarget, 'int mul2(int x) { return x * 2; }\n', 'utf8');
+        await fs.promises.writeFile(ncGtest, '#include <gtest/gtest.h>\nint main() { return 0; }\n', 'utf8');
+        const ncStage = path.join(noCmakeRoot, '_stage');
+        const stagedNc = await stageCppWorkspaceCopy(noCmakeRoot, ncStage, ncTarget, 'int mul2(int x) { return x << 1; }\n');
+        const ncRes = await runExternalCppVerification({
+          rootPath: noCmakeRoot,
+          candStageDir: ncStage,
+          targetSafe: ncTarget,
+          stagedTarget: stagedNc.stagedTarget,
+          compiler: msvcToolchain.compiler,
+          compileFlags: ['-O2'],
+          companionSources: [],
+          toStagedPath: stagedNc.toStagedPath,
+          tmpDir: noCmakeRoot,
+          toolchain: msvcToolchain,
+          timeoutMs: 5000,
+          runProcessFn: async () => {
+            throw new Error('Should not compile framework-dependent file');
+          },
+        });
+        assert.strictEqual(ncRes.externalTestsPassed, undefined);
+        assert.ok(ncRes.detail?.includes('Skipped non-standalone'));
+
+        // Finding 2: Standard non-GB C++ workflow (4 scenarios cleanly tested via mocked runProcessFn)
+        const stdEntry = path.join(noCmakeRoot, 'main_std.cpp');
+        await fs.promises.writeFile(stdEntry, '#include <iostream>\nint mul2(int);\nint main() { std::cout << mul2(3); return 0; }\n', 'utf8');
+        // Remove framework test so this fixture has zero tests
+        await fs.promises.rm(ncGtest, { force: true });
+        const stdOptFinding: CostFinding = {
+          id: 'std-finding-2',
+          language: 'cpp',
+          filePath: ncTarget,
+          relativePath: 'ops.cpp',
+          functionName: 'mul2',
+          range: { start: { line: 1, column: 1 }, end: { line: 1, column: 33 } },
+          category: 'other',
+          severity: 'medium',
+          sourceTool: 'cpp-structural',
+          title: 'Optimize mul2',
+          explanation: 'Test finding',
+          rationale: 'Test rationale',
+          suggestedImprovement: 'Bitshift',
+          optimization: {
+            ruleId: 'cpp-shift-rule',
+            title: 'Bitshift',
+            strategyTitle: 'Bitshift',
+            category: 'algorithmic',
+            transformationKind: 'code-transformation',
+            rationale: 'Opt',
+            explanation: 'Opt',
+            priorityScore: 50,
+            confidence: 'high',
+            evidenceSource: 'static-estimate',
+            assumptions: [],
+            behaviorPreservationNotes: [],
+            edgeCaseWarnings: [],
+            correctnessStatus: 'unverified',
+            editPreview: {
+              filePath: ncTarget,
+              targetRange: { start: { line: 1, column: 1 }, end: { line: 1, column: 33 } },
+              originalSnippet: 'int mul2(int x) { return x * 2; }',
+              suggestedSnippet: 'int mul2(int x) { return x << 1; }',
+              isSafeAutoApply: true,
+            },
+          },
+        };
+
+        // Case 2A: Matching stdout with NO external tests -> conservative inconclusive, speedup suppressed, and explicit disclosure
+        const noTestsRes = await runCppOptimizationBenchmark({
+          rootPath: noCmakeRoot,
+          finding: stdOptFinding,
+          toolchain: msvcToolchain,
+          entryFile: stdEntry,
+          runs: 1,
+          warmupRuns: 0,
+          runProcessFn: async () => ({
+            exitCode: 0,
+            stdout: '6',
+            stderr: '',
+            timedOut: false,
+            cancelled: false,
+            truncated: false,
+            durationMs: 1,
+          }),
+        });
+        assert.strictEqual(noTestsRes.correctnessStatus, 'inconclusive');
+        assert.strictEqual(noTestsRes.benchmark?.speedupFactor, undefined);
+        assert.ok(noTestsRes.correctnessDetails.includes('Stdout-only check'));
+        assert.ok(noTestsRes.limitations.some((l) => l.includes('Stdout-only verification')));
+
+        // Case 2B: Matching stdout WITH passing standalone external test -> notes external tests passed, no stdout-only warning
+        const passTestPath = path.join(noCmakeRoot, 'tests', 'test_mul2.cpp');
+        await fs.promises.writeFile(passTestPath, 'int mul2(int); int main() { return mul2(4) == 8 ? 0 : 1; }\n', 'utf8');
+        const withTestsRes = await runCppOptimizationBenchmark({
+          rootPath: noCmakeRoot,
+          finding: stdOptFinding,
+          toolchain: msvcToolchain,
+          entryFile: stdEntry,
+          runs: 1,
+          warmupRuns: 0,
+          runProcessFn: async () => ({
+            exitCode: 0,
+            stdout: '6',
+            stderr: '',
+            timedOut: false,
+            cancelled: false,
+            truncated: false,
+            durationMs: 1,
+          }),
+        });
+        assert.strictEqual(withTestsRes.correctnessStatus, 'passed');
+        assert.ok(withTestsRes.correctnessDetails.includes('passed external C++ tests'));
+        assert.ok(!withTestsRes.limitations.some((l) => l.includes('Stdout-only verification')));
+        assert.ok(typeof withTestsRes.benchmark?.speedupFactor === 'number');
+
+        // Case 2C: Candidate stdout mismatch -> failed, no speedup
+        const mismatchRes = await runCppOptimizationBenchmark({
+          rootPath: noCmakeRoot,
+          finding: stdOptFinding,
+          toolchain: msvcToolchain,
+          entryFile: stdEntry,
+          runs: 1,
+          warmupRuns: 0,
+          runProcessFn: async (cmd) => ({
+            exitCode: 0,
+            stdout: path.basename(cmd).startsWith('cand') ? '7' : '6',
+            stderr: '',
+            timedOut: false,
+            cancelled: false,
+            truncated: false,
+            durationMs: 1,
+          }),
+        });
+        assert.strictEqual(mismatchRes.correctnessStatus, 'failed');
+        assert.strictEqual(mismatchRes.benchmark, undefined);
+
+        // Case 2D: Candidate execution failure -> failed, no speedup (also catches spawn rejection conservatively)
+        const candSpawnFailRes = await runCppOptimizationBenchmark({
+          rootPath: noCmakeRoot,
+          finding: stdOptFinding,
+          toolchain: msvcToolchain,
+          entryFile: stdEntry,
+          runs: 1,
+          warmupRuns: 0,
+          runProcessFn: async (cmd) => {
+            if (path.basename(cmd).startsWith('cand')) {
+              throw new Error('ENOENT cand.exe');
+            }
+            return { exitCode: 0, stdout: '6', stderr: '', timedOut: false, cancelled: false, truncated: false, durationMs: 1 };
+          },
+        });
+        assert.strictEqual(candSpawnFailRes.correctnessStatus, 'failed');
+        assert.strictEqual(candSpawnFailRes.benchmark, undefined);
+        assert.ok(candSpawnFailRes.correctnessDetails.includes('ENOENT cand.exe'));
+
+        // Finding 4: Multiple standalone tests establish ALL baselines before running ANY candidate,
+        // and spawn rejections on candComp / origRun / candRun return conservative results rather than rejecting
+        const secondStandalone = path.join(noCmakeRoot, 'tests', 'test_second.cpp');
+        await fs.promises.writeFile(secondStandalone, 'int main() { return 0; }\n', 'utf8');
+        const noCmakeStage2 = path.join(noCmakeRoot, '_stage2');
+        const stagedNc2 = await stageCppWorkspaceCopy(noCmakeRoot, noCmakeStage2, ncTarget, 'int mul2(int x) { return x << 1; }\n');
+
+        let sawCandidateBuild = false;
+        const origFailBeforeCand = await runExternalCppVerification({
+          rootPath: noCmakeRoot,
+          candStageDir: noCmakeStage2,
+          targetSafe: ncTarget,
+          stagedTarget: stagedNc2.stagedTarget,
+          compiler: msvcToolchain.compiler,
+          compileFlags: ['-O2'],
+          companionSources: [],
+          toStagedPath: stagedNc2.toStagedPath,
+          tmpDir: noCmakeRoot,
+          toolchain: msvcToolchain,
+          timeoutMs: 5000,
+          runProcessFn: async (cmd, args) => {
+            const cmdBase = path.basename(cmd);
+            if (cmdBase.startsWith('test_cand_') || args.some((a) => a.includes('test_cand_'))) {
+              sawCandidateBuild = true;
+            }
+            // First test passes baseline; second test fails baseline -> must stop inconclusive before ever building candidate
+            if (cmdBase.startsWith('test_orig_1')) {
+              return { exitCode: 1, stdout: '', stderr: 'baseline test 2 failed', timedOut: false, cancelled: false, truncated: false, durationMs: 1 };
+            }
+            return { exitCode: 0, stdout: '', stderr: '', timedOut: false, cancelled: false, truncated: false, durationMs: 1 };
+          },
+        });
+        assert.strictEqual(origFailBeforeCand.externalTestsPassed, undefined);
+        assert.strictEqual(sawCandidateBuild, false);
+
+        // Spawn error on candRun returns conservative false (never uncaught rejection)
+        await fs.promises.rm(secondStandalone, { force: true });
+        const candRunThrow = await runExternalCppVerification({
+          rootPath: noCmakeRoot,
+          candStageDir: noCmakeStage2,
+          targetSafe: ncTarget,
+          stagedTarget: stagedNc2.stagedTarget,
+          compiler: msvcToolchain.compiler,
+          compileFlags: ['-O2'],
+          companionSources: [],
+          toStagedPath: stagedNc2.toStagedPath,
+          tmpDir: noCmakeRoot,
+          toolchain: msvcToolchain,
+          timeoutMs: 5000,
+          runProcessFn: async (cmd) => {
+            if (path.basename(cmd).startsWith('test_cand_')) {
+              throw new Error('DLL missing 0xc0000135');
+            }
+            return { exitCode: 0, stdout: '', stderr: '', timedOut: false, cancelled: false, truncated: false, durationMs: 1 };
+          },
+        });
+        assert.strictEqual(candRunThrow.externalTestsPassed, false);
+        assert.ok(candRunThrow.detail?.includes('0xc0000135'));
+      } finally {
+        await fs.promises.rm(noCmakeRoot, { recursive: true, force: true });
+      }
+      // Keep unused variable referenced cleanly for TS check
+      assert.ok(standaloneB.endsWith('.cxx'));
     } finally {
       await fs.promises.rm(tmpRoot, { recursive: true, force: true });
     }
