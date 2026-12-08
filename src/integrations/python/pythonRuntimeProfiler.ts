@@ -6,6 +6,7 @@ import {
   RuntimeEnvironment,
   RuntimeProfilingSummary,
   SourceRange,
+  TimeitMeasurement,
 } from '../../core/findings';
 import { isPathInsideRoot, resolveSafePath } from '../../security/pathValidator';
 import { runProcess } from '../../security/processRunner';
@@ -46,10 +47,13 @@ export interface RawBuiltinProfilerOutput {
     selfTimeMs: number;
     totalTimeMs: number;
     cpuPercent: number;
+    selfCpuPercent?: number;
+    cumulativeCpuPercent?: number;
     allocatedBytes?: number | null;
     peakMemoryBytes?: number | null;
     callCount?: number;
   }>;
+  timeit?: TimeitMeasurement | null;
   stdoutPreview?: string;
   stderrPreview?: string;
   environment?: {
@@ -183,6 +187,7 @@ export function parseScaleneJson(
         selfTimeMs: estTotalMs,
         totalTimeMs: estTotalMs,
         cpuPercent,
+        selfCpuPercent: cpuPercent,
         pythonCpuPercent: Number(pyCpu.toFixed(2)),
         cCpuPercent: Number(cCpu.toFixed(2)),
         peakMemoryBytes: fnPeakBytes,
@@ -396,31 +401,89 @@ async function tryRunScalene(options: {
   }
 }
 
-function mergeScaleneAndBuiltin(
+export function mergeScaleneAndBuiltin(
   rootPath: string,
   scalene: ParsedScaleneData,
   builtin: RawBuiltinProfilerOutput,
   thresholdPercent: number
 ): { functions: ProfiledFunctionSummary[]; totalRunTimeMs: number; peakMemoryBytes?: number } {
-  const scaleneByKey = new Map<string, ProfiledFunctionSummary>();
+  const scaleneByFile = new Map<string, ProfiledFunctionSummary[]>();
   for (const sf of scalene.functions) {
-    scaleneByKey.set(`${path.resolve(sf.filePath)}:${sf.name}`, sf);
+    const resolvedFile = path.resolve(sf.filePath);
+    const list = scaleneByFile.get(resolvedFile) ?? [];
+    list.push(sf);
+    scaleneByFile.set(resolvedFile, list);
+  }
+
+  const builtinNameCountsByFile = new Map<string, Map<string, number>>();
+  for (const bf of builtin.functions) {
+    const resolvedFile = path.resolve(bf.filePath);
+    const counts = builtinNameCountsByFile.get(resolvedFile) ?? new Map<string, number>();
+    counts.set(bf.name, (counts.get(bf.name) ?? 0) + 1);
+    builtinNameCountsByFile.set(resolvedFile, counts);
   }
 
   const merged: ProfiledFunctionSummary[] = [];
-  const usedScaleneKeys = new Set<string>();
+  const usedScalene = new Set<ProfiledFunctionSummary>();
+
+  const findBestScaleneMatch = (
+    resolvedFile: string,
+    bf: RawBuiltinProfilerOutput['functions'][number]
+  ): ProfiledFunctionSummary | undefined => {
+    const fileCandidates = (scaleneByFile.get(resolvedFile) ?? []).filter(
+      (sf) => !usedScalene.has(sf)
+    );
+    if (fileCandidates.length === 0) {
+      return undefined;
+    }
+
+    // 1. Exact qualifiedName match (e.g. when Scalene or caller provides Class.method)
+    const exactQ = fileCandidates.find(
+      (sf) => sf.qualifiedName === bf.qualifiedName && bf.qualifiedName !== '<module>'
+    );
+    if (exactQ) {
+      return exactQ;
+    }
+
+    // 2. Match same short name whose Scalene line falls inside the builtin AST range
+    const inRange = fileCandidates
+      .filter(
+        (sf) =>
+          sf.name === bf.name &&
+          sf.range.start.line >= bf.range.start.line &&
+          sf.range.start.line <= bf.range.end.line
+      )
+      .sort(
+        (a, b) =>
+          Math.abs(a.range.start.line - bf.range.start.line) -
+          Math.abs(b.range.start.line - bf.range.start.line)
+      );
+    if (inRange.length > 0) {
+      return inRange[0];
+    }
+
+    // 3. Fallback to short name ONLY when unambiguous on both sides in this file
+    const builtinCount = builtinNameCountsByFile.get(resolvedFile)?.get(bf.name) ?? 0;
+    const sameNameUnused = fileCandidates.filter((sf) => sf.name === bf.name);
+    if (builtinCount === 1 && sameNameUnused.length === 1) {
+      return sameNameUnused[0];
+    }
+
+    return undefined;
+  };
 
   for (const bf of builtin.functions) {
     const resolvedFile = path.resolve(bf.filePath);
     const relativePath = makeRelative(rootPath, resolvedFile);
-    const key = `${resolvedFile}:${bf.name}`;
-    const sc = scaleneByKey.get(key);
+    const sc = findBestScaleneMatch(resolvedFile, bf);
     if (sc) {
-      usedScaleneKeys.add(key);
+      usedScalene.add(sc);
     }
 
-    const cpuPercent = sc && sc.cpuPercent > 0 ? sc.cpuPercent : bf.cpuPercent;
-    const peakMem = sc?.peakMemoryBytes ?? bf.peakMemoryBytes ?? undefined;
+    const selfCpu = bf.selfCpuPercent ?? bf.cpuPercent;
+    const cpuPercent = sc && sc.cpuPercent > 0 ? sc.cpuPercent : selfCpu;
+    // Per-function peakMemoryBytes comes only from Scalene's per-function peak, never global process peak
+    const peakMem = sc?.peakMemoryBytes ?? undefined;
     const allocBytes = sc?.allocatedBytes ?? bf.allocatedBytes ?? undefined;
 
     merged.push({
@@ -433,23 +496,27 @@ function mergeScaleneAndBuiltin(
       selfTimeMs: bf.selfTimeMs,
       totalTimeMs: bf.totalTimeMs,
       cpuPercent,
+      selfCpuPercent: selfCpu,
+      cumulativeCpuPercent: bf.cumulativeCpuPercent,
       pythonCpuPercent: sc?.pythonCpuPercent,
       cCpuPercent: sc?.cCpuPercent,
       peakMemoryBytes: peakMem,
       allocatedBytes: allocBytes,
       callCount: bf.callCount,
-      confirmedBottleneck: cpuPercent >= thresholdPercent || bf.cpuPercent >= thresholdPercent,
+      confirmedBottleneck: cpuPercent >= thresholdPercent || selfCpu >= thresholdPercent,
       sourceProfiler: sc ? 'scalene+cProfile+tracemalloc' : 'cProfile+tracemalloc',
     });
   }
 
-  for (const [key, sf] of scaleneByKey.entries()) {
-    if (!usedScaleneKeys.has(key)) {
-      merged.push(sf);
+  for (const list of scaleneByFile.values()) {
+    for (const sf of list) {
+      if (!usedScalene.has(sf)) {
+        merged.push(sf);
+      }
     }
   }
 
-  merged.sort((a, b) => b.totalTimeMs - a.totalTimeMs || b.cpuPercent - a.cpuPercent);
+  merged.sort((a, b) => b.selfTimeMs - a.selfTimeMs || b.totalTimeMs - a.totalTimeMs || b.cpuPercent - a.cpuPercent);
 
   return {
     functions: merged,
@@ -524,13 +591,18 @@ export async function runPythonRuntimeProfiler(
     );
   }
 
-  // Run stdlib profiler if Scalene did not run, failed, or needs call-count/memory/short-run supplementation
+  // Run stdlib profiler only when Scalene did not run/failed, produced 0 samples in auto mode, or timeit was explicitly requested
   let builtinResult: RawBuiltinProfilerOutput | undefined;
   const needsBuiltin =
     !scaleneResult ||
-    scaleneResult.functions.length === 0 ||
-    isWindows() ||
+    (mode === 'auto' && scaleneResult.functions.length === 0) ||
     Boolean(options.targetFunction);
+
+  if (!needsBuiltin && isWindows() && scaleneResult) {
+    limitations.push(
+      'Executed once under Scalene (--cpu-only on Windows) without double-running the script; use builtin mode for tracemalloc memory and exact call counts.'
+    );
+  }
 
   if (needsBuiltin) {
     builtinResult = await runBuiltinProfiler({
@@ -550,11 +622,15 @@ export async function runPythonRuntimeProfiler(
     if (builtinResult.environment?.limitations) {
       limitations.push(...builtinResult.environment.limitations);
     }
+    if (builtinResult.timeit?.error) {
+      limitations.push(`timeit measurement failed for '${builtinResult.timeit.targetFunction}': ${builtinResult.timeit.error}`);
+    }
   }
 
   let functions: ProfiledFunctionSummary[];
   let totalRunTimeMs: number;
   let peakMemoryBytes: number | undefined;
+  const timeitMeasurement = builtinResult?.timeit ?? undefined;
 
   if (scaleneResult && builtinResult) {
     const merged = mergeScaleneAndBuiltin(
@@ -566,7 +642,9 @@ export async function runPythonRuntimeProfiler(
     functions = merged.functions;
     totalRunTimeMs = merged.totalRunTimeMs;
     peakMemoryBytes = merged.peakMemoryBytes;
-    usedProfilerTool = 'scalene+cProfile+tracemalloc';
+    usedProfilerTool = timeitMeasurement && !timeitMeasurement.error
+      ? 'scalene+cProfile+tracemalloc+timeit'
+      : 'scalene+cProfile+tracemalloc';
     toolVersion = `Scalene ${options.toolchain.scalene.version ?? 'unknown'} + Python ${python.version}`;
   } else if (scaleneResult) {
     functions = scaleneResult.functions;
@@ -577,6 +655,7 @@ export async function runPythonRuntimeProfiler(
     peakMemoryBytes = builtinResult.peakMemoryBytes ?? undefined;
     functions = builtinResult.functions.map((bf) => {
       const resolvedFile = path.resolve(bf.filePath);
+      const selfCpu = bf.selfCpuPercent ?? bf.cpuPercent;
       return {
         language: 'python',
         filePath: resolvedFile,
@@ -586,11 +665,14 @@ export async function runPythonRuntimeProfiler(
         range: bf.range,
         selfTimeMs: bf.selfTimeMs,
         totalTimeMs: bf.totalTimeMs,
-        cpuPercent: bf.cpuPercent,
-        peakMemoryBytes: bf.peakMemoryBytes ?? undefined,
+        cpuPercent: selfCpu,
+        selfCpuPercent: selfCpu,
+        cumulativeCpuPercent: bf.cumulativeCpuPercent,
+        // Global process peak memory must not be attributed to individual functions
+        peakMemoryBytes: undefined,
         allocatedBytes: bf.allocatedBytes ?? undefined,
         callCount: bf.callCount,
-        confirmedBottleneck: bf.cpuPercent >= thresholdPercent,
+        confirmedBottleneck: selfCpu >= thresholdPercent,
         sourceProfiler: builtinResult.environment?.profilerTool ?? 'cProfile+tracemalloc',
       };
     });
@@ -599,6 +681,15 @@ export async function runPythonRuntimeProfiler(
   } else {
     functions = [];
     totalRunTimeMs = 0;
+  }
+
+  if (timeitMeasurement) {
+    functions = functions.map((fn) =>
+      fn.qualifiedName === timeitMeasurement.targetFunction ||
+      fn.name === timeitMeasurement.targetFunction
+        ? { ...fn, timeit: timeitMeasurement }
+        : fn
+    );
   }
 
   const dedupedLimitations = Array.from(new Set(limitations));
@@ -624,6 +715,7 @@ export async function runPythonRuntimeProfiler(
     confirmedBottlenecksCount: functions.filter((f) => f.confirmedBottleneck).length,
     runtimeOnlyCount: 0,
     functions,
+    ...(timeitMeasurement ? { timeit: timeitMeasurement } : {}),
     environment,
     limitations: dedupedLimitations,
   };

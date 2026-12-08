@@ -47,44 +47,62 @@ export class CostLensCodeActionProvider implements vscode.CodeActionProvider {
         opt.evidenceSource === 'profiler-confirmed'
           ? 'Profiler-Confirmed'
           : 'Static Estimate';
+      const isGuidance = opt.transformationKind === 'guidance-only';
       const matchingDiags = costLensDiagnostics.filter((d) => d.code === finding.id);
 
-      const quickFix = new vscode.CodeAction(
-        `CostLens: Optimize This Function — ${opt.title} [${tag}]`,
-        vscode.CodeActionKind.QuickFix
-      );
-      quickFix.command = {
-        command: 'costlens.optimizeFunction',
-        title: 'CostLens: Optimize This Function',
-        arguments: [finding.id],
-      };
-      quickFix.diagnostics = matchingDiags.length > 0 ? matchingDiags : costLensDiagnostics;
-      if (idx === 0 && opt.evidenceSource === 'profiler-confirmed') {
-        quickFix.isPreferred = true;
+      if (!isGuidance) {
+        const quickFix = new vscode.CodeAction(
+          `CostLens: Optimize This Function — ${opt.title} [${tag}]`,
+          vscode.CodeActionKind.QuickFix
+        );
+        quickFix.command = {
+          command: 'costlens.optimizeFunction',
+          title: 'CostLens: Optimize This Function',
+          arguments: [finding.id],
+        };
+        quickFix.diagnostics = matchingDiags.length > 0 ? matchingDiags : costLensDiagnostics;
+        if (idx === 0 && opt.evidenceSource === 'profiler-confirmed') {
+          quickFix.isPreferred = true;
+        }
+        actions.push(quickFix);
       }
-      actions.push(quickFix);
 
       const refactor = new vscode.CodeAction(
-        `CostLens: Review Optimization Diff — ${opt.title} [${tag}]`,
+        isGuidance
+          ? `CostLens: Review Guidance — ${opt.title} [${tag}]`
+          : `CostLens: Review Optimization Diff — ${opt.title} [${tag}]`,
         vscode.CodeActionKind.RefactorRewrite
       );
       refactor.command = {
         command: 'costlens.optimizeFunction',
-        title: 'CostLens: Review Optimization Diff',
+        title: isGuidance ? 'CostLens: Review Guidance' : 'CostLens: Review Optimization Diff',
         arguments: [finding.id],
       };
       actions.push(refactor);
 
-      const benchmarkAction = new vscode.CodeAction(
-        `CostLens: Verify & Benchmark — ${opt.title} [${tag}]`,
+      const editAction = new vscode.CodeAction(
+        `CostLens: Edit Optimization Candidate — ${opt.title} [${tag}]`,
         vscode.CodeActionKind.RefactorRewrite
       );
-      benchmarkAction.command = {
-        command: 'costlens.benchmarkOptimization',
-        title: 'CostLens: Verify & Benchmark Optimization',
+      editAction.command = {
+        command: 'costlens.editCandidate',
+        title: 'CostLens: Edit Optimization Candidate',
         arguments: [finding.id],
       };
-      actions.push(benchmarkAction);
+      actions.push(editAction);
+
+      if (!isGuidance) {
+        const benchmarkAction = new vscode.CodeAction(
+          `CostLens: Verify & Benchmark — ${opt.title} [${tag}]`,
+          vscode.CodeActionKind.RefactorRewrite
+        );
+        benchmarkAction.command = {
+          command: 'costlens.benchmarkOptimization',
+          title: 'CostLens: Verify & Benchmark Optimization',
+          arguments: [finding.id],
+        };
+        actions.push(benchmarkAction);
+      }
     });
 
     if (costLensDiagnostics.length === 0) {

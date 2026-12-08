@@ -15,6 +15,12 @@ import {
   rankOptimizationFindings,
 } from '../../src/core/optimizationEngine';
 import {
+  computeMinimalLineDiffHunks,
+  findEnclosingLoopBlock,
+  findPythonImportInsertLine,
+  maskPythonStringsAndComments,
+} from '../../src/core/pythonRefactor';
+import {
   renderPostExecutionReportHtml,
   renderPreExecutionReportHtml,
 } from '../../src/reporting/htmlExporter';
@@ -22,6 +28,7 @@ import {
   buildPostExecutionReport,
   buildPreExecutionReport,
 } from '../../src/reporting/reportBuilder';
+import { WorkspaceStateStore } from '../../src/utils/workspaceState';
 
 function makeBaseFinding(overrides: Partial<CostFinding>): CostFinding {
   return {
@@ -597,8 +604,353 @@ describe('Deterministic Optimization Engine (Phase 4)', () => {
     assert.ok(sortCandidate.candidateCode.includes('arr.sort(reverse=True)'));
 
     assert.strictEqual(enriched[3].optimization?.ruleId, 'py-opt-repeated-call-cache');
+    assert.strictEqual(enriched[3].optimization?.transformationKind, 'guidance-only');
     assert.strictEqual(
       enriched[3].optimization?.editPreview?.originalSnippet.includes('for item in items:'),
+      false
+    );
+  });
+
+  it('correctly classifies transformationKind across all Python rules including linear recursion and container methods', () => {
+    const filePath = path.resolve('/demo/rules_matrix.py');
+    const source = [
+      'def lin_rec(n):', // 1
+      '    if n <= 0:', // 2
+      '        return 0', // 3
+      '    return n + lin_rec(n - 1)', // 4
+      '', // 5
+      'def count_items(xs, ys):', // 6
+      '    total = 0', // 7
+      '    for y in ys:', // 8
+      '        total += xs.count(y)', // 9
+      '    return total', // 10
+      '', // 11
+      'def unknown_in(xs, ys):', // 12
+      '    for x in xs:', // 13
+      '        if x in ys:', // 14
+      '            return True', // 15
+      '    return False', // 16
+      '', // 17
+      'def front_pop(q):', // 18
+      '    while q:', // 19
+      '        q.pop(0)', // 20
+    ].join('\n');
+
+    const findings: CostFinding[] = [
+      makeBaseFinding({
+        id: 'lin-rec',
+        filePath,
+        functionName: 'lin_rec',
+        category: 'recursion',
+        severity: 'low',
+        title: 'Linear recursion in `lin_rec`',
+        range: { start: { line: 1, column: 1 }, end: { line: 4, column: 30 } },
+      }),
+      makeBaseFinding({
+        id: 'cnt-method',
+        filePath,
+        functionName: 'count_items',
+        category: 'inefficient-lookup',
+        severity: 'medium',
+        title: 'Linear container method `.count()` inside loop',
+        range: { start: { line: 9, column: 18 }, end: { line: 9, column: 29 } },
+      }),
+      makeBaseFinding({
+        id: 'unk-in',
+        filePath,
+        functionName: 'unknown_in',
+        category: 'inefficient-lookup',
+        severity: 'medium',
+        title: 'Potential linear membership check (`in ys`) inside loop',
+        range: { start: { line: 14, column: 12 }, end: { line: 14, column: 19 } },
+        staticMetrics: {
+          isEstimate: true,
+          timeComplexity: 'O(n * m)',
+          confidence: 'low',
+          confidenceReason: 'Unknown container type',
+        },
+      }),
+      makeBaseFinding({
+        id: 'pop-zero',
+        filePath,
+        functionName: 'front_pop',
+        category: 'inefficient-lookup',
+        severity: 'high',
+        title: 'Front-of-list `.pop(0)` inside loop',
+        range: { start: { line: 20, column: 9 }, end: { line: 20, column: 17 } },
+      }),
+    ];
+
+    const enriched = generateOptimizationSuggestions(findings, {
+      sourceByFile: new Map([[filePath, source]]),
+    });
+    const byId = new Map(enriched.map((f) => [f.id, f]));
+
+    assert.strictEqual(byId.get('lin-rec')?.optimization?.ruleId, 'py-opt-linear-recursion');
+    assert.strictEqual(byId.get('lin-rec')?.optimization?.transformationKind, 'guidance-only');
+
+    assert.strictEqual(byId.get('cnt-method')?.optimization?.ruleId, 'py-opt-linear-container-method');
+    assert.strictEqual(byId.get('cnt-method')?.optimization?.transformationKind, 'guidance-only');
+
+    assert.strictEqual(byId.get('unk-in')?.optimization?.ruleId, 'py-opt-set-lookup');
+    assert.strictEqual(byId.get('unk-in')?.optimization?.transformationKind, 'guidance-only');
+
+    assert.strictEqual(byId.get('pop-zero')?.optimization?.ruleId, 'py-opt-deque-queue');
+    assert.strictEqual(byId.get('pop-zero')?.optimization?.transformationKind, 'guidance-only');
+  });
+
+  it('avoids unsafe rewrites on strings, comments, subscripts, for-else, mutated/loop-dependent hoists, and partial/side-effect swap sorts', () => {
+    const filePath = path.resolve('/demo/safety_guards.py');
+    const source = [
+      'def safe_mask_in(items_a, items_b):', // 1
+      '    for x in items_a:', // 2
+      '        msg = "not in items_b"  # in items_b', // 3
+      '        if x in items_b:', // 4
+      '            return msg', // 5
+      '', // 6
+      'def subscript_in(items_a, buckets):', // 7
+      '    for x in items_a:', // 8
+      '        if x in buckets[0]:', // 9
+      '            return True', // 10
+      '', // 11
+      'def loop_dep_hoist(n):', // 12
+      '    total = 0', // 13
+      '    for i in range(n):', // 14
+      '        total += sum(get_chunk(i))', // 15
+      '    return total', // 16
+      '', // 17
+      'def mutated_hoist(items, weights):', // 18
+      '    for item in items:', // 19
+      '        w = sorted(weights)', // 20
+      '        w.append(item)', // 21
+      '', // 22
+      'def partial_swap_sort(arr, n):', // 23
+      '    for i in range(1, n):', // 24
+      '        for j in range(1, n - 1):', // 25
+      '            if arr[j] > arr[j + 1]:', // 26
+      '                arr[j], arr[j + 1] = arr[j + 1], arr[j]', // 27
+      '', // 28
+      'def swap_with_counter(arr):', // 29
+      '    swaps = 0', // 30
+      '    for i in range(len(arr)):', // 31
+      '        for j in range(len(arr) - 1):', // 32
+      '            if arr[j] > arr[j + 1]:', // 33
+      '                arr[j], arr[j + 1] = arr[j + 1], arr[j]', // 34
+      '                swaps += 1', // 35
+      '    return swaps', // 36
+      '', // 37
+      'def read_in_join_loop(items):', // 38
+      '    out = ""', // 39
+      '    for x in items:', // 40
+      '        out += x', // 41
+      '        print(out)', // 42
+      '    return out', // 43
+      '', // 44
+      'def for_else_loop(items, target):', // 45
+      '    for x in items:', // 46
+      '        if x in target:', // 47
+      '            break', // 48
+      '    else:', // 49
+      '        return False', // 50
+    ].join('\n');
+
+    const findings: CostFinding[] = [
+      makeBaseFinding({
+        id: 'mask-in',
+        filePath,
+        category: 'inefficient-lookup',
+        severity: 'high',
+        title: 'Linear membership test (`in` list) inside loop',
+        range: { start: { line: 4, column: 12 }, end: { line: 4, column: 24 } },
+      }),
+      makeBaseFinding({
+        id: 'sub-in',
+        filePath,
+        category: 'inefficient-lookup',
+        severity: 'high',
+        title: 'Linear membership test (`in` list) inside loop',
+        range: { start: { line: 9, column: 12 }, end: { line: 9, column: 26 } },
+      }),
+      makeBaseFinding({
+        id: 'dep-hoist',
+        filePath,
+        category: 'repeated-computation',
+        severity: 'medium',
+        title: 'Potentially loop-invariant `sum(...)` inside loop',
+        range: { start: { line: 15, column: 18 }, end: { line: 15, column: 34 } },
+      }),
+      makeBaseFinding({
+        id: 'alias-hoist',
+        filePath,
+        category: 'inefficient-algorithm',
+        severity: 'high',
+        title: 'Repeated `sorted()` call inside loop',
+        range: { start: { line: 20, column: 13 }, end: { line: 20, column: 28 } },
+      }),
+      makeBaseFinding({
+        id: 'partial-sort',
+        filePath,
+        category: 'inefficient-algorithm',
+        severity: 'high',
+        title: 'Quadratic swap-based sorting pattern (depth 2)',
+        range: { start: { line: 24, column: 5 }, end: { line: 27, column: 56 } },
+      }),
+      makeBaseFinding({
+        id: 'counter-sort',
+        filePath,
+        category: 'inefficient-algorithm',
+        severity: 'high',
+        title: 'Quadratic swap-based sorting pattern (depth 2)',
+        range: { start: { line: 31, column: 5 }, end: { line: 35, column: 27 } },
+      }),
+      makeBaseFinding({
+        id: 'read-join',
+        filePath,
+        category: 'memory-allocation',
+        severity: 'medium',
+        title: 'Repeated string concatenation (`+=`) inside loop',
+        range: { start: { line: 41, column: 9 }, end: { line: 41, column: 17 } },
+      }),
+      makeBaseFinding({
+        id: 'else-in',
+        filePath,
+        category: 'inefficient-lookup',
+        severity: 'high',
+        title: 'Linear membership test (`in` list) inside loop',
+        range: { start: { line: 47, column: 12 }, end: { line: 47, column: 23 } },
+      }),
+    ];
+
+    const enriched = generateOptimizationSuggestions(findings, {
+      sourceByFile: new Map([[filePath, source]]),
+    });
+    const byId = new Map(enriched.map((f) => [f.id, f]));
+
+    // String & comment must stay untouched while code check is rewritten
+    const maskSnippet = byId.get('mask-in')?.optimization?.editPreview?.suggestedSnippet ?? '';
+    assert.strictEqual(byId.get('mask-in')?.optimization?.transformationKind, 'code-transformation');
+    assert.ok(maskSnippet.includes('msg = "not in items_b"  # in items_b'));
+    assert.ok(maskSnippet.includes('if x in items_b_set:'));
+
+    // Subscript `buckets[0]` must NOT become `buckets_set[0]`
+    assert.strictEqual(byId.get('sub-in')?.optimization?.transformationKind, 'guidance-only');
+    assert.strictEqual(
+      byId.get('sub-in')?.optimization?.editPreview?.suggestedSnippet.includes('buckets_set[0]'),
+      false
+    );
+
+    // Loop-dependent expression & aliased sorted() result must fall back to guidance-only
+    assert.strictEqual(byId.get('dep-hoist')?.optimization?.transformationKind, 'guidance-only');
+    assert.strictEqual(byId.get('alias-hoist')?.optimization?.transformationKind, 'guidance-only');
+
+    // Partial sub-range sort & swap counter must fall back to guidance-only (never drop swaps or sort whole array)
+    assert.strictEqual(byId.get('partial-sort')?.optimization?.transformationKind, 'guidance-only');
+    assert.strictEqual(byId.get('counter-sort')?.optimization?.transformationKind, 'guidance-only');
+
+    // Reading `out` inside loop must not rewrite to `"".join`
+    assert.strictEqual(byId.get('read-join')?.optimization?.transformationKind, 'guidance-only');
+
+    // `for...else` detected accurately and avoids unsafe rewrite
+    const elseBlock = findEnclosingLoopBlock(source, 47);
+    assert.strictEqual(elseBlock?.hasElseClause, true);
+    assert.strictEqual(byId.get('else-in')?.optimization?.transformationKind, 'guidance-only');
+  });
+
+  it('supports Edit Candidate state updates resetting stale benchmarks and computes minimal line hunks', () => {
+    const filePath = path.resolve('/demo/edit_cand.py');
+    const source = [
+      'def slow(xs):',
+      '    for x in xs:',
+      '        if x in [1, 2, 3]:',
+      '            return True',
+      '    return False',
+    ].join('\n');
+
+    const [enriched] = generateOptimizationSuggestions(
+      [
+        makeBaseFinding({
+          id: 'ec-1',
+          filePath,
+          relativePath: 'edit_cand.py',
+          functionName: 'slow',
+          category: 'inefficient-lookup',
+          severity: 'high',
+          title: 'Linear membership test (`in` list) inside loop',
+          range: { start: { line: 3, column: 12 }, end: { line: 3, column: 26 } },
+        }),
+      ],
+      { sourceByFile: new Map([[filePath, source]]) }
+    );
+
+    const store = new WorkspaceStateStore();
+    store.setFindings([
+      {
+        ...enriched,
+        optimization: {
+          ...enriched.optimization!,
+          correctnessStatus: 'passed',
+          benchmark: {
+            runs: 3,
+            warmupRuns: 1,
+            originalMedianMs: 10,
+            optimizedMedianMs: 2,
+            speedupFactor: 5,
+            environment: {
+              os: 'test',
+              runtimeOrCompilerVersion: 'Python 3.12',
+              inputDescription: 'xs',
+              profilerTool: 'bench',
+              toolVersion: '1.0',
+              limitations: [],
+            },
+          },
+        },
+      },
+    ]);
+
+    const editedCode = [
+      'TARGETS = {1, 2, 3}',
+      'def slow(xs):',
+      '    return any(x in TARGETS for x in xs)',
+    ].join('\n');
+
+    store.updateOptimizationCandidate('ec-1', {
+      candidateCode: editedCode,
+      candidateFilePath: path.join(os.tmpdir(), 'costlens-candidates', 'ec-1-edit_cand.py'),
+      editPreview: {
+        filePath,
+        targetRange: { start: { line: 1, column: 1 }, end: { line: 5, column: 17 } },
+        originalSnippet: source,
+        suggestedSnippet: editedCode,
+        isSafeAutoApply: true,
+      },
+    });
+
+    const updated = store.getSnapshot().findings[0];
+    assert.strictEqual(updated.optimization?.correctnessStatus, 'unverified');
+    assert.strictEqual(updated.optimization?.benchmark, undefined);
+    assert.strictEqual(updated.optimization?.transformationKind, 'code-transformation');
+
+    const prepared = prepareOptimizationCandidate(updated, source);
+    assert.strictEqual(prepared.ok, true);
+    assert.strictEqual(prepared.candidateCode, editedCode);
+
+    // Minimal line diff hunks separate top import insertion from bottom body edit
+    const origDoc = ['"""Doc."""', 'def a():', '    pass', 'def b():', '    return 1'].join('\n');
+    const editDoc = ['"""Doc."""', 'import functools', 'def a():', '    pass', 'def b():', '    return 2'].join('\n');
+    const hunks = computeMinimalLineDiffHunks(origDoc, editDoc);
+    assert.strictEqual(hunks.length, 2);
+    assert.strictEqual(hunks[0].deleteCount, 0);
+    assert.deepStrictEqual(hunks[0].replacementLines, ['import functools']);
+    assert.strictEqual(hunks[1].startLine, 5);
+    assert.deepStrictEqual(hunks[1].replacementLines, ['    return 2']);
+
+    assert.strictEqual(
+      findPythonImportInsertLine(['#!/usr/bin/env python3', '"""Mod."""', 'from __future__ import annotations', 'x = 1'], 'import functools'),
+      3
+    );
+    assert.strictEqual(
+      maskPythonStringsAndComments('re.compile(r"a#b")  # comment').codeOnly.includes('#'),
       false
     );
   });

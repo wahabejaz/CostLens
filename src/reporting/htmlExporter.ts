@@ -29,6 +29,10 @@ function renderOptimizationRecommendationsRows(
         item.evidenceSource === 'profiler-confirmed'
           ? '<span class="badge badge-confirmed">Profiler-Confirmed</span>'
           : '<span class="badge badge-estimate">Static Estimate</span>';
+      const kindLabel =
+        item.transformationKind === 'code-transformation'
+          ? 'Code Transformation'
+          : 'Guidance Only';
       const caveats = [
         ...item.behaviorPreservationNotes.map((n) => `<li><strong>Behavior:</strong> ${escapeHtml(n)}</li>`),
         ...item.edgeCaseWarnings.map((w) => `<li><strong>Caveat:</strong> ${escapeHtml(w)}</li>`),
@@ -42,7 +46,7 @@ function renderOptimizationRecommendationsRows(
         : '';
 
       return `<tr>
-        <td>${evidenceBadge}<div class="muted">Priority ${item.priorityScore}/100</div></td>
+        <td>${evidenceBadge}<div class="muted">${escapeHtml(kindLabel)} &bull; Priority ${item.priorityScore}/100</div></td>
         <td><code>${escapeHtml(item.relativePath)}:${item.line}</code>${
           item.functionName ? `<div class="muted">${escapeHtml(item.functionName)}</div>` : ''
         }</td>

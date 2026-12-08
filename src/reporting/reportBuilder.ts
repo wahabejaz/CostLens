@@ -6,6 +6,7 @@ import {
   EvidenceSource,
   FindingSeverity,
   OptimizationCategory,
+  OptimizationTransformationKind,
   ProfiledFunctionSummary,
   ProjectScanSummary,
   RuntimeEnvironment,
@@ -26,6 +27,7 @@ export interface OptimizationRecommendationEntry {
   severity: FindingSeverity;
   evidenceSource: EvidenceSource;
   evidenceLabel: 'Profiler-Confirmed' | 'Static Estimate';
+  transformationKind: OptimizationTransformationKind;
   priorityScore: number;
   ruleId: string;
   title: string;
@@ -83,6 +85,7 @@ function buildOptimizationRecommendations(
         opt.evidenceSource === 'profiler-confirmed'
           ? 'Profiler-Confirmed'
           : 'Static Estimate',
+      transformationKind: opt.transformationKind ?? 'guidance-only',
       priorityScore: opt.priorityScore,
       ruleId: opt.ruleId,
       title: opt.title,

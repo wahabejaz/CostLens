@@ -103,29 +103,55 @@ def _collect_tracemalloc_by_location(
 
 def _run_timeit_target(
     entry_real: str,
+    root_real: str,
     target_function: str,
     iterations: int,
-) -> dict[str, Any] | None:
-    """Optionally benchmarks a zero-argument callable via timeit + tracemalloc."""
-    spec = importlib.util.spec_from_file_location("_costlens_timeit_target", entry_real)
-    if spec is None or spec.loader is None:
-        return {"error": f"Could not load module from {entry_real}"}
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    fn = getattr(module, target_function, None)
-    if not callable(fn):
-        return {"error": f"Target '{target_function}' is not callable in {entry_real}"}
+) -> dict[str, Any]:
+    """Optionally benchmarks a zero-argument callable via timeit."""
+    entry_dir = os.path.dirname(entry_real)
+    orig_sys_path = list(sys.path)
+    if root_real not in sys.path:
+        sys.path.insert(0, root_real)
+    if entry_dir not in sys.path:
+        sys.path.insert(0, entry_dir)
+    try:
+        spec = importlib.util.spec_from_file_location("_costlens_timeit_target", entry_real)
+        if spec is None or spec.loader is None:
+            return {
+                "targetFunction": target_function,
+                "iterations": max(1, iterations),
+                "minPerIterMs": 0.0,
+                "medianPerIterMs": 0.0,
+                "samplesMs": [],
+                "error": f"Could not load module from {entry_real}",
+            }
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        fn = getattr(module, target_function, None)
+        if not callable(fn):
+            return {
+                "targetFunction": target_function,
+                "iterations": max(1, iterations),
+                "minPerIterMs": 0.0,
+                "medianPerIterMs": 0.0,
+                "samplesMs": [],
+                "error": f"Target '{target_function}' is not callable in {entry_real}",
+            }
 
-    timer = timeit.Timer(fn)
-    samples = timer.repeat(repeat=3, number=max(1, iterations))
-    per_iter_ms = sorted((s / max(1, iterations)) * 1000.0 for s in samples)
-    return {
-        "targetFunction": target_function,
-        "iterations": max(1, iterations),
-        "minPerIterMs": round(per_iter_ms[0], 4),
-        "medianPerIterMs": round(per_iter_ms[len(per_iter_ms) // 2], 4),
-        "samplesMs": [round(s * 1000.0, 4) for s in samples],
-    }
+        iters = max(1, iterations)
+        timer = timeit.Timer(fn)
+        samples = timer.repeat(repeat=3, number=iters)
+        per_iter_ms = [round((s / iters) * 1000.0, 4) for s in samples]
+        sorted_ms = sorted(per_iter_ms)
+        return {
+            "targetFunction": target_function,
+            "iterations": iters,
+            "minPerIterMs": sorted_ms[0],
+            "medianPerIterMs": sorted_ms[len(sorted_ms) // 2],
+            "samplesMs": per_iter_ms,
+        }
+    finally:
+        sys.path = orig_sys_path
 
 
 def main() -> int:
@@ -267,7 +293,8 @@ def main() -> int:
 
             self_ms = round(float(self_sec) * 1000.0, 4)
             total_ms = round(float(cum_sec) * 1000.0, 4)
-            cpu_pct = round(min(100.0, (total_ms / denom_ms) * 100.0), 2)
+            self_cpu_pct = round(min(100.0, max(0.0, (self_ms / denom_ms) * 100.0)), 2)
+            cum_cpu_pct = round(min(100.0, max(0.0, (total_ms / denom_ms) * 100.0)), 2)
 
             functions.append(
                 {
@@ -277,29 +304,39 @@ def main() -> int:
                     "range": fn_range,
                     "selfTimeMs": self_ms,
                     "totalTimeMs": total_ms,
-                    "cpuPercent": cpu_pct,
+                    "cpuPercent": self_cpu_pct,
+                    "selfCpuPercent": self_cpu_pct,
+                    "cumulativeCpuPercent": cum_cpu_pct,
                     "allocatedBytes": alloc_bytes if tracemalloc_active else None,
-                    "peakMemoryBytes": peak_memory_bytes if tracemalloc_active else None,
+                    # Global process peak memory must not be attributed to individual functions
+                    "peakMemoryBytes": None,
                     "callCount": int(total_calls),
                     "primitiveCallCount": int(prim_calls),
                 }
             )
 
-    functions.sort(key=lambda f: (f["totalTimeMs"], f["selfTimeMs"]), reverse=True)
+    functions.sort(key=lambda f: (f["selfTimeMs"], f["totalTimeMs"]), reverse=True)
 
     timeit_result: dict[str, Any] | None = None
     if target_function:
         try:
-            timeit_result = _run_timeit_target(entry_real, str(target_function), timeit_iterations)
+            timeit_result = _run_timeit_target(entry_real, root_real, str(target_function), timeit_iterations)
         except Exception as exc:
-            timeit_result = {"error": f"{type(exc).__name__}: {exc}"}
+            timeit_result = {
+                "targetFunction": str(target_function),
+                "iterations": max(1, timeit_iterations),
+                "minPerIterMs": 0.0,
+                "medianPerIterMs": 0.0,
+                "samplesMs": [],
+                "error": f"{type(exc).__name__}: {exc}",
+            }
 
     limitations: list[str] = [
-        "cProfile measures Python/C-call execution overhead via deterministic hooks; wall-clock times reflect profiling overhead.",
+        "cProfile measures Python/C-call execution overhead via deterministic hooks; cpuPercent reflects own self-time share (excluding callee time).",
     ]
     if tracemalloc_active:
         limitations.append(
-            "tracemalloc tracks allocations made through the Python memory allocator only; direct C-extension mallocs are excluded."
+            "tracemalloc tracks allocations made through the Python memory allocator only (direct C-extension mallocs are excluded); per-function allocatedBytes reflects live traced bytes at snapshot end while peakMemoryBytes is process-wide."
         )
 
     result = {

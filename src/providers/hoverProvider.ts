@@ -82,7 +82,11 @@ export class CostLensHoverProvider implements vscode.HoverProvider {
           md.appendMarkdown(`\n`);
         }
         if (rm.cpuPercent !== undefined) {
-          md.appendMarkdown(`- **CPU Share:** ${rm.cpuPercent}%\n`);
+          const cpuDetail =
+            rm.cumulativeCpuPercent !== undefined && rm.selfCpuPercent !== undefined
+              ? `${rm.selfCpuPercent}% self (${rm.cumulativeCpuPercent}% cumulative)`
+              : `${rm.cpuPercent}%`;
+          md.appendMarkdown(`- **CPU Share:** ${cpuDetail}\n`);
         }
         if (rm.allocatedBytes !== undefined) {
           const mb = (rm.allocatedBytes / (1024 * 1024)).toFixed(2);
@@ -111,8 +115,12 @@ export class CostLensHoverProvider implements vscode.HoverProvider {
           opt.evidenceSource === 'profiler-confirmed'
             ? 'Profiler-Confirmed'
             : 'Static Estimate';
+        const kindLabel =
+          opt.transformationKind === 'guidance-only'
+            ? 'Guidance Only (Manual Refactor / Edit Candidate)'
+            : 'Code Transformation';
         md.appendMarkdown(
-          `\n\n#### Optimization Recommendation [${optSourceLabel} | Priority ${opt.priorityScore}/100]\n`
+          `\n\n#### Optimization Recommendation [${optSourceLabel} | ${kindLabel} | Priority ${opt.priorityScore}/100]\n`
         );
         md.appendMarkdown(`- **Strategy (\`${opt.category}\`):** ${opt.title}\n`);
         md.appendMarkdown(`- **Rationale:** ${opt.rationale}\n`);

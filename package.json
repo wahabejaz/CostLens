@@ -80,6 +80,11 @@
         "icon": "$(wand)"
       },
       {
+        "command": "costlens.editCandidate",
+        "title": "CostLens: Edit Optimization Candidate",
+        "icon": "$(edit)"
+      },
+      {
         "command": "costlens.benchmarkOptimization",
         "title": "CostLens: Verify & Benchmark Optimization",
         "icon": "$(pulse)"
@@ -169,9 +174,14 @@
           "group": "inline@1"
         },
         {
-          "command": "costlens.benchmarkOptimization",
+          "command": "costlens.editCandidate",
           "when": "view == costlens.findings && viewItem == costlens.optimizableFinding",
           "group": "inline@2"
+        },
+        {
+          "command": "costlens.benchmarkOptimization",
+          "when": "view == costlens.findings && viewItem == costlens.optimizableFinding",
+          "group": "inline@3"
         }
       ]
     },

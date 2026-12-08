@@ -27,105 +27,77 @@ export interface PythonToolchainStatus {
   limitations: string[];
 }
 
-async function probePythonCandidate(
+interface CombinedPythonProbeResult {
+  spec: PythonCommandSpec;
+  radon: { available: boolean; version?: string };
+  scalene: { available: boolean; version?: string };
+}
+
+const SINGLE_PROBE_SCRIPT = [
+  'import importlib.metadata, importlib.util, json, sys',
+  'radon_info = {"available": False, "version": None}',
+  'try:',
+  '    import radon',
+  '    radon_info = {"available": True, "version": getattr(radon, "__version__", "unknown")}',
+  'except Exception:',
+  '    pass',
+  'scalene_info = {"available": False, "version": None}',
+  'try:',
+  '    if importlib.util.find_spec("scalene") is not None:',
+  '        ver = "unknown"',
+  '        try:',
+  '            ver = importlib.metadata.version("scalene")',
+  '        except Exception:',
+  '            pass',
+  '        scalene_info = {"available": True, "version": ver}',
+  'except Exception:',
+  '    pass',
+  'print(json.dumps({"version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}", "executable": sys.executable, "radon": radon_info, "scalene": scalene_info}))',
+].join('\n');
+
+async function probePythonWithTools(
   command: string,
   prefixArgs: string[],
   timeoutMs: number
-): Promise<PythonCommandSpec | null> {
+): Promise<CombinedPythonProbeResult | null> {
   try {
-    const res = await runProcess(
-      command,
-      [
-        ...prefixArgs,
-        '-c',
-        'import json, sys; print(json.dumps({"version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}", "executable": sys.executable}))',
-      ],
-      { timeoutMs: Math.min(timeoutMs, 5000) }
-    );
+    const res = await runProcess(command, [...prefixArgs, '-c', SINGLE_PROBE_SCRIPT], {
+      timeoutMs: Math.min(timeoutMs, 5000),
+    });
     if (res.exitCode !== 0 || res.timedOut) {
       return null;
     }
-    const parsed = JSON.parse(res.stdout.trim()) as { version?: string; executable?: string };
+    const parsed = JSON.parse(res.stdout.trim()) as {
+      version?: string;
+      executable?: string;
+      radon?: { available?: boolean; version?: string | null };
+      scalene?: { available?: boolean; version?: string | null };
+    };
     const version = parsed.version ?? '';
     if (!/^\d+\.\d+\.\d+/.test(version)) {
       return null;
     }
     const executablePath = parsed.executable ? path.resolve(parsed.executable) : command;
-    return {
+    const spec: PythonCommandSpec = {
       command,
       prefixArgs,
       displayPath: prefixArgs.length > 0 ? `${command} ${prefixArgs.join(' ')}` : command,
       executablePath,
       version,
     };
+    return {
+      spec,
+      radon: {
+        available: Boolean(parsed.radon?.available),
+        version: parsed.radon?.version ?? undefined,
+      },
+      scalene: {
+        available: Boolean(parsed.scalene?.available),
+        version: parsed.scalene?.version ?? undefined,
+      },
+    };
   } catch {
     return null;
-  }
-}
-
-async function probeRadonOnInterpreter(
-  python: PythonCommandSpec,
-  timeoutMs: number
-): Promise<{ available: boolean; version?: string; reason?: string }> {
-  try {
-    const radonProbe = await runProcess(
-      python.command,
-      [
-        ...python.prefixArgs,
-        '-c',
-        'import json, radon; print(json.dumps({"version": getattr(radon, "__version__", "unknown")}))',
-      ],
-      { timeoutMs: Math.min(timeoutMs, 5000) }
-    );
-    if (radonProbe.exitCode === 0) {
-      const parsed = JSON.parse(radonProbe.stdout.trim()) as { version?: string };
-      return {
-        available: true,
-        version: parsed.version ?? 'unknown',
-      };
-    }
-    return {
-      available: false,
-      reason: 'Radon package is not installed in this Python environment.',
-    };
-  } catch (err) {
-    return {
-      available: false,
-      reason: err instanceof Error ? err.message : String(err),
-    };
-  }
-}
-
-async function probeScaleneOnInterpreter(
-  python: PythonCommandSpec,
-  timeoutMs: number
-): Promise<{ available: boolean; version?: string; reason?: string }> {
-  try {
-    const scaleneProbe = await runProcess(
-      python.command,
-      [
-        ...python.prefixArgs,
-        '-c',
-        'import importlib.metadata, importlib.util, json; spec = importlib.util.find_spec("scalene"); assert spec is not None; ver = "unknown";\ntry:\n ver = importlib.metadata.version("scalene")\nexcept Exception:\n pass\nprint(json.dumps({"version": ver}))',
-      ],
-      { timeoutMs: Math.min(timeoutMs, 5000) }
-    );
-    if (scaleneProbe.exitCode === 0 && scaleneProbe.stdout.trim()) {
-      const parsed = JSON.parse(scaleneProbe.stdout.trim()) as { version?: string };
-      return {
-        available: true,
-        version: parsed.version ?? 'unknown',
-      };
-    }
-    return {
-      available: false,
-      reason: 'Scalene package is not installed in this Python environment.',
-    };
-  } catch (err) {
-    return {
-      available: false,
-      reason: err instanceof Error ? err.message : String(err),
-    };
   }
 }
 
@@ -145,9 +117,26 @@ function dedupeKeyForExecutable(executablePath: string): string {
   return isWindows() ? executablePath.toLowerCase() : executablePath;
 }
 
+function dedupeRawCandidates(
+  candidates: ReadonlyArray<{ command: string; prefixArgs: string[] }>
+): Array<{ command: string; prefixArgs: string[] }> {
+  const seen = new Set<string>();
+  const unique: Array<{ command: string; prefixArgs: string[] }> = [];
+  for (const c of candidates) {
+    const normCmd = isWindows() ? c.command.toLowerCase() : c.command;
+    const key = `${normCmd}::${c.prefixArgs.join('\0')}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      unique.push(c);
+    }
+  }
+  return unique;
+}
+
 /**
  * Discovers the primary Python 3 interpreter (configured path -> project venv -> system Python)
- * and resolves optional static analysis tools across fallback interpreters if missing from the venv.
+ * and resolves optional static/profiling tools in a single subprocess probe per candidate,
+ * falling back across remaining interpreters only when tools are missing from the primary.
  */
 export async function detectPythonToolchain(options: {
   rootPath: string;
@@ -177,22 +166,24 @@ export async function detectPythonToolchain(options: {
     rawCandidates.push({ command: 'python', prefixArgs: [] });
   }
 
-  let python: PythonCommandSpec | null = null;
+  const candidates = dedupeRawCandidates(rawCandidates);
+
+  let primaryProbe: CombinedPythonProbeResult | null = null;
   let primaryCandidateIndex = -1;
-  for (let i = 0; i < rawCandidates.length; i++) {
-    const found = await probePythonCandidate(
-      rawCandidates[i].command,
-      rawCandidates[i].prefixArgs,
+  for (let i = 0; i < candidates.length; i++) {
+    const found = await probePythonWithTools(
+      candidates[i].command,
+      candidates[i].prefixArgs,
       timeoutMs
     );
     if (found) {
-      python = found;
+      primaryProbe = found;
       primaryCandidateIndex = i;
       break;
     }
   }
 
-  if (!python) {
+  if (!primaryProbe) {
     limitations.push('Python interpreter was not found. Configure `costlens.pythonPath` or install Python 3.10+.');
     return {
       python: null,
@@ -210,6 +201,7 @@ export async function detectPythonToolchain(options: {
     };
   }
 
+  const python = primaryProbe.spec;
   const [majorStr, minorStr] = python.version.split('.');
   const major = Number(majorStr);
   const minor = Number(minorStr);
@@ -219,75 +211,60 @@ export async function detectPythonToolchain(options: {
     );
   }
 
-  // Probe Radon and Scalene on primary Python first (fast path)
-  const [primaryRadon, primaryScalene] = await Promise.all([
-    probeRadonOnInterpreter(python, timeoutMs),
-    probeScaleneOnInterpreter(python, timeoutMs),
-  ]);
-
   let radonStatus: ToolProbeStatus | undefined;
   let scaleneStatus: ToolProbeStatus | undefined;
 
-  if (primaryRadon.available) {
+  if (primaryProbe.radon.available) {
     radonStatus = {
       available: true,
-      version: primaryRadon.version,
+      version: primaryProbe.radon.version,
       python,
     };
   }
-  if (primaryScalene.available) {
+  if (primaryProbe.scalene.available) {
     scaleneStatus = {
       available: true,
-      version: primaryScalene.version,
+      version: primaryProbe.scalene.version,
       python,
       reason: isWindows()
-        ? 'Scalene detected on Windows (CPU/memory sampling may be partial; CostLens automatically supplements/falls back to cProfile + tracemalloc).'
+        ? 'Scalene detected on Windows (runs in --cpu-only mode; CostLens falls back to cProfile + tracemalloc only when Scalene emits no samples).'
         : undefined,
     };
   }
 
   if (!radonStatus || !scaleneStatus) {
-    // Only probe remaining interpreters if primary Python lacks Radon or Scalene
-    const remainingCandidates = rawCandidates.slice(primaryCandidateIndex + 1);
+    // Probe remaining interpreters once each in parallel only when primary lacks Radon or Scalene
+    const remainingCandidates = candidates.slice(primaryCandidateIndex + 1);
     const probedFallbacks = await Promise.all(
-      remainingCandidates.map((c) => probePythonCandidate(c.command, c.prefixArgs, timeoutMs))
+      remainingCandidates.map((c) => probePythonWithTools(c.command, c.prefixArgs, timeoutMs))
     );
 
     const seen = new Set<string>([dedupeKeyForExecutable(python.executablePath)]);
-    const uniqueFallbacks: PythonCommandSpec[] = [];
     for (const fb of probedFallbacks) {
       if (!fb) {
         continue;
       }
-      const key = dedupeKeyForExecutable(fb.executablePath);
-      if (!seen.has(key)) {
-        seen.add(key);
-        uniqueFallbacks.push(fb);
+      const key = dedupeKeyForExecutable(fb.spec.executablePath);
+      if (seen.has(key)) {
+        continue;
       }
-    }
+      seen.add(key);
 
-    for (const fb of uniqueFallbacks) {
-      if (!radonStatus) {
-        const probe = await probeRadonOnInterpreter(fb, timeoutMs);
-        if (probe.available) {
-          radonStatus = {
-            available: true,
-            version: probe.version,
-            python: fb,
-            reason: `Resolved from fallback Python (${fb.executablePath}) since not installed in ${python.executablePath}.`,
-          };
-        }
+      if (!radonStatus && fb.radon.available) {
+        radonStatus = {
+          available: true,
+          version: fb.radon.version,
+          python: fb.spec,
+          reason: `Resolved from fallback Python (${fb.spec.executablePath}) since not installed in ${python.executablePath}.`,
+        };
       }
-      if (!scaleneStatus) {
-        const probe = await probeScaleneOnInterpreter(fb, timeoutMs);
-        if (probe.available) {
-          scaleneStatus = {
-            available: true,
-            version: probe.version,
-            python: fb,
-            reason: `Resolved from fallback Python (${fb.executablePath}) since not installed in ${python.executablePath}.`,
-          };
-        }
+      if (!scaleneStatus && fb.scalene.available) {
+        scaleneStatus = {
+          available: true,
+          version: fb.scalene.version,
+          python: fb.spec,
+          reason: `Resolved from fallback Python (${fb.spec.executablePath}) since not installed in ${python.executablePath}.`,
+        };
       }
       if (radonStatus && scaleneStatus) {
         break;

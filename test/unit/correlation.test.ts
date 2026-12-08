@@ -211,4 +211,99 @@ describe('Static-to-Runtime Correlation Engine (Phase 3)', () => {
     assert.strictEqual(result.profilingSummary.confirmedBottlenecksCount, 2);
     assert.strictEqual(result.profilingSummary.runtimeOnlyCount, 1);
   });
+
+  it('disambiguates functions sharing identical short names using range when correlating', () => {
+    const methodFile = path.join(root, 'multi_methods.py');
+    const staticFindings: CostFinding[] = [
+      {
+        id: 'm-alpha',
+        language: 'python',
+        filePath: methodFile,
+        relativePath: 'multi_methods.py',
+        range: { start: { line: 12, column: 9 }, end: { line: 14, column: 20 } },
+        category: 'nested-loop',
+        severity: 'high',
+        sourceTool: 'python-ast',
+        title: 'Nested loop in Alpha',
+        explanation: 'Loop.',
+        rationale: 'O(n^2).',
+        suggestedImprovement: 'Index.',
+      },
+      {
+        id: 'm-beta',
+        language: 'python',
+        filePath: methodFile,
+        relativePath: 'multi_methods.py',
+        range: { start: { line: 34, column: 9 }, end: { line: 36, column: 20 } },
+        category: 'nested-loop',
+        severity: 'high',
+        sourceTool: 'python-ast',
+        title: 'Nested loop in Beta',
+        explanation: 'Loop.',
+        rationale: 'O(n^2).',
+        suggestedImprovement: 'Index.',
+      },
+    ];
+
+    const profilingSummary: RuntimeProfilingSummary = {
+      profiledAt: '2026-12-07T00:00:00.000Z',
+      durationMs: 100,
+      entryFile: methodFile,
+      entryRelativePath: 'multi_methods.py',
+      profilerMode: 'builtin',
+      totalRunTimeMs: 100,
+      confirmedBottlenecksCount: 1,
+      runtimeOnlyCount: 0,
+      functions: [
+        {
+          language: 'python',
+          filePath: methodFile,
+          relativePath: 'multi_methods.py',
+          name: 'process',
+          qualifiedName: 'Alpha.process',
+          range: { start: { line: 10, column: 5 }, end: { line: 18, column: 20 } },
+          selfTimeMs: 2,
+          totalTimeMs: 2,
+          cpuPercent: 2,
+          confirmedBottleneck: false,
+          sourceProfiler: 'cProfile+tracemalloc',
+        },
+        {
+          language: 'python',
+          filePath: methodFile,
+          relativePath: 'multi_methods.py',
+          name: 'process',
+          qualifiedName: 'Beta.process',
+          range: { start: { line: 30, column: 5 }, end: { line: 40, column: 20 } },
+          selfTimeMs: 75,
+          totalTimeMs: 75,
+          cpuPercent: 75,
+          confirmedBottleneck: true,
+          sourceProfiler: 'cProfile+tracemalloc',
+        },
+        {
+          language: 'python',
+          filePath: methodFile,
+          relativePath: 'multi_methods.py',
+          name: 'process',
+          qualifiedName: 'Gamma.process',
+          range: { start: { line: 50, column: 5 }, end: { line: 60, column: 20 } },
+          selfTimeMs: 1,
+          totalTimeMs: 1,
+          cpuPercent: 1,
+          confirmedBottleneck: false,
+          sourceProfiler: 'cProfile+tracemalloc',
+        },
+      ],
+      environment: baseEnv,
+      limitations: [],
+    };
+
+    const res = correlateFindings(staticFindings, profilingSummary, { bottleneckCpuThresholdPercent: 15 });
+    const byId = new Map(res.findings.map((f) => [f.id, f]));
+    assert.strictEqual(byId.get('m-alpha')?.correlation?.status, 'low-runtime-impact');
+    assert.strictEqual(byId.get('m-alpha')?.runtimeMetrics?.cpuPercent, 2);
+    assert.strictEqual(byId.get('m-beta')?.correlation?.status, 'confirmed');
+    assert.strictEqual(byId.get('m-beta')?.runtimeMetrics?.cpuPercent, 75);
+  });
 });

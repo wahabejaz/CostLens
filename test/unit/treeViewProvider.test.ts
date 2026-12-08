@@ -111,8 +111,16 @@ const vscodeMock = {
   },
   WorkspaceEdit: class {
     public readonly replacements: Array<{ uri: unknown; range: unknown; text: string }> = [];
+    public readonly insertions: Array<{ uri: unknown; pos: unknown; text: string }> = [];
+    public readonly deletions: Array<{ uri: unknown; range: unknown }> = [];
     replace(uri: unknown, range: unknown, text: string) {
       this.replacements.push({ uri, range, text });
+    }
+    insert(uri: unknown, pos: unknown, text: string) {
+      this.insertions.push({ uri, pos, text });
+    }
+    delete(uri: unknown, range: unknown) {
+      this.deletions.push({ uri, range });
     }
   },
   languages: {
@@ -197,6 +205,7 @@ import {
   resolveBenchmarkWorkload,
 } from '../../src/commands/benchmarkOptimization';
 import {
+  buildTargetedWorkspaceEdit,
   CostLensCandidateContentProvider,
   runOptimizeFunctionCommand,
 } from '../../src/commands/optimizeCode';
@@ -358,6 +367,7 @@ describe('VS Code Providers & Extension Activation', () => {
     assert.ok(registeredCommands.has('costlens.profileProject'));
     assert.ok(registeredCommands.has('costlens.generatePostReport'));
     assert.ok(registeredCommands.has('costlens.optimizeFunction'));
+    assert.ok(registeredCommands.has('costlens.editCandidate'));
     assert.ok(registeredCommands.has('costlens.refreshDashboard'));
     assert.ok(registeredCommands.has('costlens.clearResults'));
     assert.ok(registeredCommands.has('costlens.openSettings'));
@@ -613,12 +623,14 @@ describe('VS Code Providers & Extension Activation', () => {
     const lenses = lensProvider.provideCodeLenses(mockDoc);
     assert.strictEqual(lenses.length, 2);
     assert.ok((lenses[1].command?.title ?? '').includes('Optimize This Function'));
+    assert.ok((lenses[1].command?.title ?? '').includes('Code Transform'));
     assert.strictEqual(lenses[1].command?.command, 'costlens.optimizeFunction');
 
     const hover = hoverProvider.provideHover(mockDoc, new vscodeMock.Position(1, 15) as never);
     assert.ok(hover);
     const hoverMd = (hover.contents as unknown as { value: string }).value;
     assert.ok(hoverMd.includes('Optimization Recommendation'));
+    assert.ok(hoverMd.includes('Code Transformation'));
     assert.ok(hoverMd.includes('Behavior Preservation'));
     assert.ok(hoverMd.includes('Caveats & Edge Cases'));
 
@@ -630,6 +642,7 @@ describe('VS Code Providers & Extension Activation', () => {
     );
     assert.ok(actions.some((a) => a.kind === vscodeMock.CodeActionKind.QuickFix && a.title.includes('Optimize This Function')));
     assert.ok(actions.some((a) => a.kind === vscodeMock.CodeActionKind.RefactorRewrite && a.title.includes('Review Optimization Diff')));
+    assert.ok(actions.some((a) => a.kind === vscodeMock.CodeActionKind.RefactorRewrite && a.title.includes('Edit Optimization Candidate')));
     assert.ok(actions.some((a) => a.kind === vscodeMock.CodeActionKind.RefactorRewrite && a.title.includes('Verify & Benchmark')));
 
     // Phase 5: recording benchmark updates Dashboard, CodeLens, and Hover
@@ -894,5 +907,179 @@ describe('VS Code Providers & Extension Activation', () => {
     mockOpenDocs = [];
     candidateProvider.dispose();
     diagProvider.dispose();
+  });
+
+  it('distinguishes guidance-only suggestions and applies targeted WorkspaceEdits for imports & custom hunks', async () => {
+    const store = new WorkspaceStateStore();
+    const lensProvider = new CostLensCodeLensProvider(store);
+    const actionProvider = new CostLensCodeActionProvider(store);
+    const hoverProvider = new CostLensHoverProvider(store);
+
+    const filePath = require('path').resolve('/sample/guidance_demo.py');
+    const sourceText = [
+      '"""Docstring."""',
+      '',
+      'def fib(n):',
+      '    if n <= 1:',
+      '        return n',
+      '    return fib(n - 1) + fib(n - 2)',
+      '',
+      'def branchy(x):',
+      '    if x > 0:',
+      '        return x',
+      '    return -x',
+    ].join('\n');
+
+    const rawFindings: CostFinding[] = [
+      {
+        id: 'g-fib',
+        language: 'python',
+        filePath,
+        relativePath: 'guidance_demo.py',
+        functionName: 'fib',
+        range: { start: { line: 3, column: 1 }, end: { line: 6, column: 35 } },
+        category: 'recursion',
+        severity: 'high',
+        sourceTool: 'python-ast',
+        title: 'Unmemoized branching recursion in `fib`',
+        explanation: 'Exponential branching.',
+        rationale: 'O(2^n).',
+        suggestedImprovement: 'Use @lru_cache.',
+      },
+      {
+        id: 'g-cc',
+        language: 'python',
+        filePath,
+        relativePath: 'guidance_demo.py',
+        functionName: 'branchy',
+        range: { start: { line: 8, column: 1 }, end: { line: 11, column: 14 } },
+        category: 'high-complexity',
+        severity: 'medium',
+        sourceTool: 'radon',
+        title: 'High cyclomatic complexity (12, rank C)',
+        explanation: 'High branching.',
+        rationale: 'Hard to test.',
+        suggestedImprovement: 'Use guard clauses.',
+      },
+    ];
+
+    const enriched = generateOptimizationSuggestions(rawFindings, {
+      sourceByFile: new Map([[filePath, sourceText]]),
+    });
+
+    store.setAnalysisResult(
+      {
+        analyzedAt: '2026-12-07T00:00:00.000Z',
+        durationMs: 10,
+        filesAnalyzed: 1,
+        functionsAnalyzed: 2,
+        classesFound: 0,
+        complexityDistribution: {},
+        highPriorityCount: 1,
+        cpuConcernsCount: 1,
+        memoryConcernsCount: 0,
+        optimizationOpportunitiesCount: 2,
+        functions: [
+          {
+            language: 'python',
+            filePath,
+            relativePath: 'guidance_demo.py',
+            name: 'fib',
+            qualifiedName: 'fib',
+            range: { start: { line: 3, column: 1 }, end: { line: 6, column: 35 } },
+            loopCount: 0,
+            maxLoopDepth: 0,
+            conditionalCount: 1,
+            callCount: 2,
+            isRecursive: true,
+            estimatedTimeComplexity: 'O(2^n)',
+            estimatedSpaceComplexity: 'O(n)',
+            confidence: 'medium',
+            confidenceReason: 'Branching recursion',
+          },
+          {
+            language: 'python',
+            filePath,
+            relativePath: 'guidance_demo.py',
+            name: 'branchy',
+            qualifiedName: 'branchy',
+            range: { start: { line: 8, column: 1 }, end: { line: 11, column: 14 } },
+            loopCount: 0,
+            maxLoopDepth: 0,
+            conditionalCount: 1,
+            callCount: 0,
+            isRecursive: false,
+            estimatedTimeComplexity: 'O(1)',
+            estimatedSpaceComplexity: 'O(1)',
+            cyclomaticComplexity: 12,
+            confidence: 'high',
+            confidenceReason: 'Radon',
+          },
+        ],
+        parseErrors: [],
+        limitations: [],
+      },
+      enriched
+    );
+
+    const mockDoc = { uri: { fsPath: filePath } } as unknown as Parameters<typeof lensProvider.provideCodeLenses>[0];
+    const lenses = lensProvider.provideCodeLenses(mockDoc);
+    assert.ok(lenses.some((l) => (l.command?.title ?? '').includes('Review Guidance') && (l.command?.title ?? '').includes('Guidance Only')));
+
+    const ccHover = hoverProvider.provideHover(mockDoc, new vscodeMock.Position(8, 2) as never);
+    const ccHoverMd = (ccHover?.contents as unknown as { value: string }).value;
+    assert.ok(ccHoverMd.includes('Guidance Only'));
+
+    const ccActions = actionProvider.provideCodeActions(
+      mockDoc,
+      new vscodeMock.Range(new vscodeMock.Position(8, 0), new vscodeMock.Position(9, 0)) as never,
+      { diagnostics: [] } as never
+    );
+    assert.strictEqual(
+      ccActions.some((a) => a.kind === vscodeMock.CodeActionKind.QuickFix),
+      false,
+      'Guidance-only suggestion should not offer a QuickFix auto-apply'
+    );
+    assert.ok(ccActions.some((a) => a.title.includes('Review Guidance')));
+    assert.ok(ccActions.some((a) => a.title.includes('Edit Optimization Candidate')));
+
+    // Guidance-only suggestion blocks blind Accept & Apply
+    const lines = sourceText.split('\n');
+    const fakeDoc = {
+      uri: { fsPath: filePath },
+      lineCount: lines.length,
+      getText: () => sourceText,
+      lineAt: (idx: number) => ({ text: lines[idx] ?? '' }),
+      save: async () => true,
+    };
+    mockOpenDocs = [fakeDoc];
+    const candidateProvider = new CostLensCandidateContentProvider();
+    const silentLogger = { info: () => {}, warn: () => {}, error: () => {} };
+    applyEditCalls = [];
+    nextInfoResponse = 'Reject';
+    const guidanceRes = await runOptimizeFunctionCommand(store, silentLogger, candidateProvider, 'g-cc');
+    assert.strictEqual(guidanceRes, false);
+    assert.strictEqual(applyEditCalls.length, 0);
+
+    // Targeted WorkspaceEdit for fib (@functools.lru_cache + import functools) inserts import + replaces def line without replacing whole file
+    const fibFinding = store.getSnapshot().findings.find((f) => f.id === 'g-fib')!;
+    const wsEdit = buildTargetedWorkspaceEdit(
+      fakeDoc as never,
+      vscodeMock.Uri.file(filePath) as never,
+      sourceText,
+      fibFinding.optimization!.editPreview!
+    ) as unknown as {
+      insertions: Array<{ pos: { line: number }; text: string }>;
+      replacements: Array<{ range: { start: { line: number }; end: { line: number } }; text: string }>;
+    };
+    assert.strictEqual(wsEdit.insertions.length, 1);
+    assert.strictEqual(wsEdit.insertions[0].pos.line, 1);
+    assert.ok(wsEdit.insertions[0].text.startsWith('import functools'));
+    assert.strictEqual(wsEdit.replacements.length, 1);
+    assert.strictEqual(wsEdit.replacements[0].range.start.line, 2);
+    assert.strictEqual(wsEdit.replacements[0].range.end.line, 2);
+
+    mockOpenDocs = [];
+    candidateProvider.dispose();
   });
 });
