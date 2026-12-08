@@ -364,6 +364,38 @@ def _verify_with_project_tests(
     }
 
 
+def _load_target_module(
+    root_real: str,
+    target_real: str,
+    candidate_source: str | None,
+    baseline_modules: set[str],
+) -> Any:
+    """Purges project modules and loads a fresh target module outside the timer."""
+    _purge_project_modules(root_real, baseline_modules)
+    target_dir = os.path.dirname(target_real)
+    if root_real not in sys.path:
+        sys.path.insert(0, root_real)
+    if target_dir not in sys.path:
+        sys.path.insert(0, target_dir)
+
+    with _candidate_import_context(target_real, candidate_source):
+        if candidate_source is not None:
+            loader = _CandidateSourceLoader(
+                "_costlens_bench_target", target_real, candidate_source
+            )
+            spec = importlib.util.spec_from_loader("_costlens_bench_target", loader)
+        else:
+            spec = importlib.util.spec_from_file_location(
+                "_costlens_bench_target", target_real
+            )
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Unable to load target module: {target_real}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["_costlens_bench_target"] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+
 def _execute_workload_once(
     root_real: str,
     target_real: str,
@@ -373,8 +405,16 @@ def _execute_workload_once(
     function_name: str | None,
     call_expression: str | None,
     baseline_modules: set[str],
+    *,
+    measure_memory: bool = True,
+    compiled_expr: Any = None,
 ) -> dict[str, Any]:
-    """Executes one isolated run of the workload and measures elapsed ms + peak memory."""
+    """Executes one isolated run of the workload.
+
+    For call_expression and function_name targets, module loading/compilation
+    and tracemalloc instrumentation are kept outside the perf_counter_ns timing
+    window so import/tracing overhead does not distort fast callable measurements.
+    """
     _purge_project_modules(root_real, baseline_modules)
     gc.collect()
 
@@ -383,6 +423,7 @@ def _execute_workload_once(
     saved_argv = sys.argv[:]
     return_value: Any = None
     has_return = False
+    peak_bytes = 0
 
     target_dir = os.path.dirname(target_real)
     if root_real not in sys.path:
@@ -390,59 +431,73 @@ def _execute_workload_once(
     if target_dir not in sys.path:
         sys.path.insert(0, target_dir)
 
-    with _candidate_import_context(target_real, candidate_source):
-        tracemalloc.start()
+    if call_expression or (function_name and not entry_real):
+        mod = _load_target_module(
+            root_real, target_real, candidate_source, baseline_modules
+        )
+        callable_target: Any = None
+        expr_code = compiled_expr
+        if call_expression:
+            if expr_code is None:
+                expr_code = compile(call_expression, "<costlens_expr>", "eval")
+        else:
+            callable_target = _resolve_qualified_attr(mod, function_name or "")
+            if not callable(callable_target):
+                raise TypeError(f"'{function_name}' is not callable")
+
+        gc_was_enabled = gc.isenabled()
+        if measure_memory:
+            tracemalloc.start()
+        else:
+            gc.disable()
         t0 = time.perf_counter_ns()
         try:
             with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
-                if call_expression:
-                    spec = importlib.util.spec_from_file_location(
-                        "_costlens_bench_target", target_real
-                    )
-                    if spec is None or spec.loader is None:
-                        raise RuntimeError(f"Unable to load target module: {target_real}")
-                    mod = importlib.util.module_from_spec(spec)
-                    sys.modules["_costlens_bench_target"] = mod
-                    spec.loader.exec_module(mod)
-                    return_value = eval(call_expression, mod.__dict__, mod.__dict__)
-                    has_return = True
-                elif entry_real:
+                if expr_code is not None:
+                    return_value = eval(expr_code, mod.__dict__, mod.__dict__)
+                else:
+                    return_value = callable_target()
+                has_return = True
+        finally:
+            elapsed_ns = time.perf_counter_ns() - t0
+            if measure_memory:
+                _, peak_bytes = tracemalloc.get_traced_memory()
+                tracemalloc.stop()
+            elif gc_was_enabled:
+                gc.enable()
+            sys.argv = saved_argv
+            _purge_project_modules(root_real, baseline_modules)
+    elif entry_real:
+        compiled_script = None
+        if candidate_source is not None and _norm_path(entry_real) == _norm_path(target_real):
+            compiled_script = compile(candidate_source, entry_real, "exec")
+
+        with _candidate_import_context(target_real, candidate_source):
+            if measure_memory:
+                tracemalloc.start()
+            t0 = time.perf_counter_ns()
+            try:
+                with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
                     sys.argv = [entry_real, *entry_args]
-                    if candidate_source is not None and _norm_path(entry_real) == _norm_path(
-                        target_real
-                    ):
-                        compiled = compile(candidate_source, entry_real, "exec")
+                    if compiled_script is not None:
                         ns: dict[str, Any] = {
                             "__name__": "__main__",
                             "__file__": entry_real,
                             "__package__": None,
                             "__cached__": None,
                         }
-                        exec(compiled, ns, ns)
+                        exec(compiled_script, ns, ns)
                     else:
                         runpy.run_path(entry_real, run_name="__main__")
-                elif function_name:
-                    spec = importlib.util.spec_from_file_location(
-                        "_costlens_bench_target", target_real
-                    )
-                    if spec is None or spec.loader is None:
-                        raise RuntimeError(f"Unable to load target module: {target_real}")
-                    mod = importlib.util.module_from_spec(spec)
-                    sys.modules["_costlens_bench_target"] = mod
-                    spec.loader.exec_module(mod)
-                    fn = _resolve_qualified_attr(mod, function_name)
-                    if not callable(fn):
-                        raise TypeError(f"'{function_name}' is not callable")
-                    return_value = fn()
-                    has_return = True
-                else:
-                    raise ValueError("No runnable entrypoint, callExpression, or function provided.")
-        finally:
-            elapsed_ns = time.perf_counter_ns() - t0
-            _, peak_bytes = tracemalloc.get_traced_memory()
-            tracemalloc.stop()
-            sys.argv = saved_argv
-            _purge_project_modules(root_real, baseline_modules)
+            finally:
+                elapsed_ns = time.perf_counter_ns() - t0
+                if measure_memory:
+                    _, peak_bytes = tracemalloc.get_traced_memory()
+                    tracemalloc.stop()
+                sys.argv = saved_argv
+                _purge_project_modules(root_real, baseline_modules)
+    else:
+        raise ValueError("No runnable entrypoint, callExpression, or function provided.")
 
     return {
         "elapsedMs": elapsed_ns / 1_000_000.0,
@@ -639,13 +694,18 @@ def main() -> int:
     else:
         correctness_status = "inconclusive"
 
-    # 4. Controlled interleaved warmup + measured benchmark runs
+    # 4. Controlled interleaved warmup + measured benchmark runs (timing isolated from tracemalloc)
+    compiled_expr = (
+        compile(call_expression, "<costlens_expr>", "eval")
+        if call_expression
+        else None
+    )
     benchmark_payload: dict[str, Any] | None = None
-    if orig_check is not None and cand_check is not None:
+    if orig_check is not None and cand_check is not None and correctness_status != "failed":
         orig_times_ms: list[float] = []
         cand_times_ms: list[float] = []
-        orig_peaks: list[int] = []
-        cand_peaks: list[int] = []
+        orig_peaks: list[int] = [int(orig_check["peakMemoryBytes"])]
+        cand_peaks: list[int] = [int(cand_check["peakMemoryBytes"])]
 
         try:
             for _ in range(warmup_runs):
@@ -658,6 +718,8 @@ def main() -> int:
                     function_name,
                     call_expression,
                     baseline_modules,
+                    measure_memory=False,
+                    compiled_expr=compiled_expr,
                 )
                 _execute_workload_once(
                     root_real,
@@ -668,6 +730,8 @@ def main() -> int:
                     function_name,
                     call_expression,
                     baseline_modules,
+                    measure_memory=False,
+                    compiled_expr=compiled_expr,
                 )
 
             for run_idx in range(runs):
@@ -681,6 +745,8 @@ def main() -> int:
                         function_name,
                         call_expression,
                         baseline_modules,
+                        measure_memory=False,
+                        compiled_expr=compiled_expr,
                     )
                     c_res = _execute_workload_once(
                         root_real,
@@ -691,6 +757,8 @@ def main() -> int:
                         function_name,
                         call_expression,
                         baseline_modules,
+                        measure_memory=False,
+                        compiled_expr=compiled_expr,
                     )
                 else:
                     c_res = _execute_workload_once(
@@ -702,6 +770,8 @@ def main() -> int:
                         function_name,
                         call_expression,
                         baseline_modules,
+                        measure_memory=False,
+                        compiled_expr=compiled_expr,
                     )
                     o_res = _execute_workload_once(
                         root_real,
@@ -712,12 +782,12 @@ def main() -> int:
                         function_name,
                         call_expression,
                         baseline_modules,
+                        measure_memory=False,
+                        compiled_expr=compiled_expr,
                     )
 
                 orig_times_ms.append(float(o_res["elapsedMs"]))
                 cand_times_ms.append(float(c_res["elapsedMs"]))
-                orig_peaks.append(int(o_res["peakMemoryBytes"]))
-                cand_peaks.append(int(c_res["peakMemoryBytes"]))
 
             orig_median = statistics.median(orig_times_ms)
             cand_median = statistics.median(cand_times_ms)
@@ -725,7 +795,11 @@ def main() -> int:
             cand_std = statistics.stdev(cand_times_ms) if len(cand_times_ms) >= 2 else 0.0
             orig_mem = int(statistics.median(orig_peaks))
             cand_mem = int(statistics.median(cand_peaks))
-            speedup = (orig_median / cand_median) if cand_median > 0 else 1.0
+            speedup: float | None = (
+                round(orig_median / cand_median, 4)
+                if correctness_status == "passed" and cand_median > 0
+                else None
+            )
 
             benchmark_payload = {
                 "runs": runs,
@@ -736,7 +810,7 @@ def main() -> int:
                 "optimizedStdDevMs": round(cand_std, 4),
                 "originalPeakMemoryBytes": orig_mem,
                 "optimizedPeakMemoryBytes": cand_mem,
-                "speedupFactor": round(speedup, 4),
+                "speedupFactor": speedup,
                 "memoryDeltaBytes": cand_mem - orig_mem,
                 "originalSamplesMs": [round(x, 4) for x in orig_times_ms],
                 "optimizedSamplesMs": [round(x, 4) for x in cand_times_ms],
@@ -745,6 +819,10 @@ def main() -> int:
             limitations.append(
                 f"Benchmark measurement aborted during repeated execution: {type(exc).__name__}: {exc}"
             )
+    elif correctness_status == "failed":
+        limitations.append(
+            "Benchmark timing and speedup omitted because correctness verification failed."
+        )
     elif workload_error:
         limitations.append(f"Workload benchmark could not run: {workload_error}")
 

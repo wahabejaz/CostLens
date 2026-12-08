@@ -43,6 +43,7 @@ export async function runAnalyzeProjectCommand(
   const configuredPythonPath = config.get<string>('pythonPath', '');
   const configuredCppCompiler = config.get<string>('cppCompilerPath', '');
   const configuredClangTidy = config.get<string>('clangTidyPath', '');
+  const configuredGoogleBenchmark = config.get<string>('googleBenchmarkPath', '');
   const timeoutMs = config.get<number>('executionTimeoutMs', 30000);
   const cyclomaticThreshold = config.get<number>('cyclomaticComplexityThreshold', 10);
 
@@ -120,6 +121,7 @@ export async function runAnalyzeProjectCommand(
             rootPath: scanSummary.rootPath,
             configuredCompilerPath: configuredCppCompiler,
             configuredClangTidyPath: configuredClangTidy,
+            configuredGoogleBenchmarkPath: configuredGoogleBenchmark,
             timeoutMs,
           });
           logger.info(

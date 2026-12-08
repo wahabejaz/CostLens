@@ -16,6 +16,7 @@ let mockOpenDocs: Array<{
 }> = [];
 let nextInfoResponse: string | undefined;
 let errorMessagesShown: Array<{ message: string; buttons: string[] }> = [];
+let getConfigurationCalls: Array<{ section: string; scopePath?: string }> = [];
 let applyEditCalls: unknown[] = [];
 
 const vscodeMock = {
@@ -137,9 +138,12 @@ const vscodeMock = {
     get textDocuments() {
       return mockOpenDocs;
     },
-    getConfiguration: () => ({
-      get: (_key: string, defaultValue: unknown) => defaultValue,
-    }),
+    getConfiguration: (section: string, scope?: { fsPath?: string }) => {
+      getConfigurationCalls.push({ section, scopePath: scope?.fsPath });
+      return {
+        get: (_key: string, defaultValue: unknown) => defaultValue,
+      };
+    },
     onDidOpenTextDocument: () => ({ dispose: () => {} }),
     registerTextDocumentContentProvider: () => ({ dispose: () => {} }),
     openTextDocument: async (uri: { fsPath: string }) => {
@@ -197,10 +201,15 @@ const originalLoad = (Module as unknown as { _load: (...args: unknown[]) => unkn
   };
 
 import {
+  formatBenchmarkSummaryToast,
+  resolveBenchmarkWorkload,
+} from '../../src/commands/benchmarkOptimization';
+import {
   buildTargetedWorkspaceEdit,
   CostLensCandidateContentProvider,
   runOptimizeFunctionCommand,
 } from '../../src/commands/optimizeCode';
+import { preserveOptimizationStateAcrossProfiling } from '../../src/commands/profileProject';
 import { generateOptimizationSuggestions } from '../../src/core/optimizationEngine';
 import { activate } from '../../src/extension';
 import { CostLensCodeActionProvider } from '../../src/providers/codeActionProvider';
@@ -208,6 +217,7 @@ import { CostLensCodeLensProvider } from '../../src/providers/codeLensProvider';
 import { CostLensDiagnosticsProvider } from '../../src/providers/diagnosticsProvider';
 import { CostLensHoverProvider } from '../../src/providers/hoverProvider';
 import { DashboardTreeProvider, FindingsTreeProvider } from '../../src/providers/treeViewProvider';
+import { parseCliArgs } from '../../src/utils/cliArgs';
 
 describe('VS Code Providers & Extension Activation', () => {
   it('renders dashboard metrics, configs, dependencies, and actions after a scan', () => {
@@ -779,6 +789,120 @@ describe('VS Code Providers & Extension Activation', () => {
     assert.strictEqual(errorMessagesShown.length, 1);
     assert.ok(errorMessagesShown[0].message.includes('FAILED'));
     assert.ok(!errorMessagesShown[0].buttons.includes('Accept & Apply'));
+
+    // Failed/inconclusive speedup suppression across CodeLens, Dashboard, Findings, Hover, and toast
+    const bogusBench = {
+      runs: 3,
+      warmupRuns: 1,
+      originalMedianMs: 20,
+      optimizedMedianMs: 2,
+      speedupFactor: 10,
+      environment: env,
+    };
+    store.recordFindingBenchmark(
+      'opt-1',
+      {
+        correctnessStatus: 'inconclusive',
+        correctnessDetails: 'No tests found',
+        benchmark: bogusBench,
+      },
+      {
+        findingId: 'opt-1',
+        filePath,
+        relativePath: 'opt_demo.py',
+        functionName: 'sum_squares',
+        ruleId: 'py-opt-generator-expr',
+        optimizationTitle: enriched.optimization!.title,
+        category: 'memory',
+        evidenceSource: 'static-estimate',
+        correctnessStatus: 'inconclusive',
+        correctnessDetails: 'No tests found',
+        benchmark: bogusBench,
+      },
+      {
+        durationMs: 50,
+        entryRelativePath: 'opt_demo.py',
+        runs: 3,
+        warmupRuns: 1,
+        environment: env,
+        limitations: [],
+      }
+    );
+
+    const incLenses = lensProvider.provideCodeLenses(mockDoc);
+    assert.ok(!(incLenses[1].command?.title ?? '').includes('10.00x'));
+    assert.ok((incLenses[1].command?.title ?? '').includes('INCONCLUSIVE'));
+
+    const incHover = hoverProvider.provideHover(mockDoc, new vscodeMock.Position(1, 15) as never);
+    const incHoverMd = (incHover?.contents as unknown as { value: string }).value;
+    assert.ok(!incHoverMd.includes('10.00x'));
+
+    const incToast = formatBenchmarkSummaryToast(enriched, {
+      findingId: 'opt-1',
+      correctnessStatus: 'inconclusive',
+      correctnessDetails: 'No tests found',
+      benchmark: bogusBench,
+      environment: env,
+      entry: {
+        findingId: 'opt-1',
+        filePath,
+        relativePath: 'opt_demo.py',
+        ruleId: 'py-opt-generator-expr',
+        optimizationTitle: enriched.optimization!.title,
+        category: 'memory',
+        evidenceSource: 'static-estimate',
+        correctnessStatus: 'inconclusive',
+        benchmark: bogusBench,
+      },
+      limitations: [],
+      durationMs: 50,
+    });
+    assert.ok(!incToast.includes('10.00x'));
+    assert.ok(incToast.includes('unverified'));
+
+    // Re-profiling state preservation retains prior benchmark & custom candidateCode
+    const priorWithCustom = [
+      {
+        ...store.getSnapshot().findings[0],
+        optimization: {
+          ...store.getSnapshot().findings[0].optimization!,
+          candidateCode: '# custom user-edited candidate\ndef sum_squares(n):\n    return sum(i * i for i in range(n))\n',
+          correctnessStatus: 'passed' as const,
+          correctnessDetails: 'Verified before re-profile',
+          benchmark: bogusBench,
+        },
+      },
+    ];
+    const regeneratedFindings = generateOptimizationSuggestions([baseFinding], {
+      sourceByFile: new Map([[filePath, sourceText]]),
+    });
+    const preserved = preserveOptimizationStateAcrossProfiling(priorWithCustom, regeneratedFindings);
+    assert.strictEqual(preserved[0].optimization?.correctnessStatus, 'passed');
+    assert.strictEqual(preserved[0].optimization?.benchmark?.speedupFactor, 10);
+    assert.ok(preserved[0].optimization?.candidateCode?.includes('# custom user-edited candidate'));
+
+    // Shared parseCliArgs and folder-scoped getConfiguration
+    assert.deepStrictEqual(
+      parseCliArgs('--flag "path with spaces\\file.py" \'single quoted\''),
+      ['--flag', 'path with spaces\\file.py', 'single quoted']
+    );
+    getConfigurationCalls = [];
+    await resolveBenchmarkWorkload(
+      '/demo-folder',
+      [
+        {
+          filePath: '/demo-folder/app.py',
+          relativePath: 'app.py',
+          language: 'python',
+          sizeBytes: 100,
+          lineCount: 10,
+        },
+      ],
+      enriched
+    );
+    assert.strictEqual(getConfigurationCalls.length, 1);
+    assert.strictEqual(getConfigurationCalls[0].section, 'costlens');
+    assert.strictEqual(getConfigurationCalls[0].scopePath, enriched.filePath);
 
     mockOpenDocs = [];
     candidateProvider.dispose();

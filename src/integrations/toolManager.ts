@@ -313,6 +313,9 @@ export interface CppToolStatus {
   command?: string;
   version?: string;
   useWsl?: boolean;
+  includeDirs?: string[];
+  libraryDirs?: string[];
+  libraries?: string[];
   installHint?: string;
   reason?: string;
 }
@@ -441,6 +444,101 @@ function getCompilerPathCandidates(configuredPath?: string): Array<{
   return candidates;
 }
 
+export function discoverGoogleBenchmarkInstall(options: {
+  rootPath: string;
+  configuredPath?: string;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  extraSearchRoots?: readonly string[];
+  fileExists?: (p: string) => boolean;
+}): {
+  found: boolean;
+  prefix?: string;
+  includeDirs: string[];
+  libraryDirs: string[];
+  libraries: string[];
+} {
+  const plat = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  const exists = options.fileExists ?? fs.existsSync;
+  const triplets =
+    plat === 'win32'
+      ? ['x64-windows', 'x64-windows-static', 'x86-windows']
+      : plat === 'darwin'
+        ? ['arm64-osx', 'x64-osx']
+        : ['x64-linux', 'arm64-linux'];
+
+  const candidatePrefixes: string[] = [];
+  if (options.configuredPath?.trim()) {
+    const trimmed = options.configuredPath.trim();
+    candidatePrefixes.push(trimmed);
+    if (path.basename(trimmed).toLowerCase() === 'include') {
+      candidatePrefixes.push(path.dirname(trimmed));
+    }
+  }
+
+  for (const t of triplets) {
+    candidatePrefixes.push(path.join(options.rootPath, 'vcpkg_installed', t));
+  }
+  if (env.VCPKG_ROOT) {
+    for (const t of triplets) {
+      candidatePrefixes.push(path.join(env.VCPKG_ROOT, 'installed', t));
+    }
+  }
+  if (env.BENCHMARK_DIR) {
+    candidatePrefixes.push(env.BENCHMARK_DIR);
+  }
+  if (env.CMAKE_PREFIX_PATH) {
+    const sep = plat === 'win32' ? ';' : ':';
+    for (const p of env.CMAKE_PREFIX_PATH.split(sep)) {
+      if (p.trim()) {
+        candidatePrefixes.push(p.trim());
+      }
+    }
+  }
+  if (plat === 'win32') {
+    candidatePrefixes.push(
+      'C:\\vcpkg\\installed\\x64-windows',
+      'C:\\msys64\\ucrt64',
+      'C:\\msys64\\mingw64',
+      'C:\\Program Files\\benchmark'
+    );
+  } else {
+    candidatePrefixes.push('/usr/local', '/usr', '/opt/homebrew');
+  }
+  for (const extra of options.extraSearchRoots ?? []) {
+    candidatePrefixes.push(extra);
+  }
+
+  for (const prefix of Array.from(new Set(candidatePrefixes))) {
+    const header = path.join(prefix, 'include', 'benchmark', 'benchmark.h');
+    if (exists(header)) {
+      const includeDirs = [path.join(prefix, 'include')];
+      const libraryDirs: string[] = [];
+      const libCandidate = path.join(prefix, 'lib');
+      if (exists(libCandidate)) {
+        libraryDirs.push(libCandidate);
+      }
+      const libraries =
+        plat === 'win32' ? ['benchmark', 'shlwapi'] : ['benchmark', 'pthread'];
+      return {
+        found: true,
+        prefix,
+        includeDirs,
+        libraryDirs,
+        libraries,
+      };
+    }
+  }
+
+  return {
+    found: false,
+    includeDirs: [],
+    libraryDirs: [],
+    libraries: [],
+  };
+}
+
 /**
  * Discovers installed C++ compilers and analysis/profiling tools (clang++, g++, cl.exe,
  * clang-tidy, valgrind/callgrind or WSL Callgrind, Google Benchmark, compile_commands.json)
@@ -450,6 +548,7 @@ export async function detectCppToolchain(options: {
   rootPath: string;
   configuredCompilerPath?: string;
   configuredClangTidyPath?: string;
+  configuredGoogleBenchmarkPath?: string;
   timeoutMs?: number;
 }): Promise<CppToolchainStatus> {
   const timeoutMs = options.timeoutMs ?? 15000;
@@ -573,17 +672,50 @@ export async function detectCppToolchain(options: {
 
   let googleBenchmark: CppToolStatus = {
     available: false,
-    installHint: 'Install Google Benchmark (`vcpkg install benchmark` or `sudo apt install libbenchmark-dev`)',
+    installHint: isWindows()
+      ? 'Install Google Benchmark (`vcpkg install benchmark` or `pacman -S mingw-w64-ucrt-x86_64-benchmark`)'
+      : 'Install Google Benchmark (`vcpkg install benchmark` or `sudo apt install libbenchmark-dev`)',
     reason: 'Google Benchmark library not detected; CostLens uses its isolated C++ <chrono> benchmark harness.',
   };
 
-  if (!isWindows()) {
+  const gbenchInstall = discoverGoogleBenchmarkInstall({
+    rootPath: options.rootPath,
+    configuredPath: options.configuredGoogleBenchmarkPath,
+  });
+  if (gbenchInstall.found) {
+    googleBenchmark = {
+      available: true,
+      command: gbenchInstall.prefix,
+      version: 'header-detected',
+      includeDirs: gbenchInstall.includeDirs,
+      libraryDirs: gbenchInstall.libraryDirs,
+      libraries: gbenchInstall.libraries,
+    };
+  } else {
     const gbenchProbe = await probeBinaryVersion('pkg-config', ['--modversion', 'benchmark'], timeoutMs);
     if (gbenchProbe.ok) {
+      const cflagsRes = await probeBinaryVersion('pkg-config', ['--cflags', '--libs', 'benchmark'], timeoutMs);
+      const includeDirs: string[] = [];
+      const libraryDirs: string[] = [];
+      const libraries: string[] = [];
+      if (cflagsRes.ok) {
+        for (const tok of cflagsRes.output.split(/\s+/)) {
+          if (tok.startsWith('-I') && tok.length > 2) {
+            includeDirs.push(tok.slice(2));
+          } else if (tok.startsWith('-L') && tok.length > 2) {
+            libraryDirs.push(tok.slice(2));
+          } else if (tok.startsWith('-l') && tok.length > 2) {
+            libraries.push(tok.slice(2));
+          }
+        }
+      }
       googleBenchmark = {
         available: true,
         command: 'pkg-config',
         version: extractVersionString(gbenchProbe.output),
+        includeDirs,
+        libraryDirs,
+        libraries: libraries.length > 0 ? libraries : isWindows() ? ['benchmark', 'shlwapi'] : ['benchmark', 'pthread'],
       };
     }
   }

@@ -155,8 +155,13 @@ export class DashboardTreeProvider implements vscode.TreeDataProvider<DashboardI
     if (snapshot.benchmarkSummary) {
       const bs = snapshot.benchmarkSummary;
       const bestSpeedup = bs.entries
-        .filter((e) => e.correctnessStatus === 'passed' && e.benchmark)
-        .reduce((max, e) => Math.max(max, e.benchmark!.speedupFactor), 0);
+        .filter(
+          (e) =>
+            e.correctnessStatus === 'passed' &&
+            typeof e.benchmark?.speedupFactor === 'number' &&
+            Number.isFinite(e.benchmark.speedupFactor)
+        )
+        .reduce((max, e) => Math.max(max, e.benchmark!.speedupFactor!), 0);
       items.push(
         new DashboardItem('Verified Optimizations', 'metric', vscode.TreeItemCollapsibleState.None, {
           description: `${bs.passedCount}/${bs.totalEvaluated} passed (${bs.improvedCount} faster${bs.failedCount > 0 ? `, ${bs.failedCount} failed` : ''})`,
@@ -247,12 +252,16 @@ export class DashboardTreeProvider implements vscode.TreeDataProvider<DashboardI
               opt.evidenceSource === 'profiler-confirmed'
                 ? 'Profiler-Confirmed'
                 : 'Static Estimate';
+            const hasVerifiedSpeedup =
+              opt.correctnessStatus === 'passed' &&
+              typeof opt.benchmark?.speedupFactor === 'number' &&
+              Number.isFinite(opt.benchmark.speedupFactor);
             const kindTag =
               opt.transformationKind === 'guidance-only' ? 'Guidance Only' : 'Code Transform';
             const benchTag =
               opt.correctnessStatus !== 'unverified'
-                ? opt.benchmark
-                  ? ` | ${opt.correctnessStatus.toUpperCase()} ${opt.benchmark.speedupFactor.toFixed(2)}x`
+                ? hasVerifiedSpeedup
+                  ? ` | ${opt.correctnessStatus.toUpperCase()} ${opt.benchmark!.speedupFactor!.toFixed(2)}x`
                   : ` | ${opt.correctnessStatus.toUpperCase()}`
                 : '';
             const caveats = opt.edgeCaseWarnings.join(' ');
@@ -265,8 +274,10 @@ export class DashboardTreeProvider implements vscode.TreeDataProvider<DashboardI
                 opt.correctnessStatus !== 'unverified'
                   ? `Correctness: ${opt.correctnessStatus.toUpperCase()}${opt.correctnessDetails ? ` — ${opt.correctnessDetails}` : ''}`
                   : '',
-                opt.benchmark
-                  ? `Benchmark: ${opt.benchmark.originalMedianMs.toFixed(2)} ms -> ${opt.benchmark.optimizedMedianMs.toFixed(2)} ms (${opt.benchmark.speedupFactor.toFixed(2)}x)`
+                opt.benchmark && opt.correctnessStatus !== 'failed'
+                  ? `Benchmark: ${opt.benchmark.originalMedianMs.toFixed(2)} ms -> ${opt.benchmark.optimizedMedianMs.toFixed(2)} ms${
+                      hasVerifiedSpeedup ? ` (${opt.benchmark.speedupFactor!.toFixed(2)}x)` : ''
+                    }`
                   : '',
                 caveats ? `Caveats: ${caveats}` : '',
                 'Click to open side-by-side optimization diff review.',
@@ -622,10 +633,15 @@ export class FindingsTreeProvider implements vscode.TreeDataProvider<FindingsTre
       : '';
     const corrNote = finding.correlation ? `\nCorrelation: ${finding.correlation.status} — ${finding.correlation.explanation}` : '';
     const opt = finding.optimization;
+    const hasVerifiedSpeedup =
+      opt !== undefined &&
+      opt.correctnessStatus === 'passed' &&
+      typeof opt.benchmark?.speedupFactor === 'number' &&
+      Number.isFinite(opt.benchmark.speedupFactor);
     const benchBadge =
       opt && opt.correctnessStatus !== 'unverified'
-        ? opt.benchmark
-          ? ` | ${opt.correctnessStatus.toUpperCase()} ${opt.benchmark.speedupFactor.toFixed(2)}x`
+        ? hasVerifiedSpeedup
+          ? ` | ${opt.correctnessStatus.toUpperCase()} ${opt.benchmark!.speedupFactor!.toFixed(2)}x`
           : ` | ${opt.correctnessStatus.toUpperCase()}`
         : '';
     const optTag = opt
@@ -642,8 +658,10 @@ export class FindingsTreeProvider implements vscode.TreeDataProvider<FindingsTre
           opt.correctnessStatus !== 'unverified'
             ? `Correctness: ${opt.correctnessStatus.toUpperCase()}${opt.correctnessDetails ? ` — ${opt.correctnessDetails}` : ''}`
             : '',
-          opt.benchmark
-            ? `Benchmark: ${opt.benchmark.originalMedianMs.toFixed(2)} ms -> ${opt.benchmark.optimizedMedianMs.toFixed(2)} ms (${opt.benchmark.speedupFactor.toFixed(2)}x)`
+          opt.benchmark && opt.correctnessStatus !== 'failed'
+            ? `Benchmark: ${opt.benchmark.originalMedianMs.toFixed(2)} ms -> ${opt.benchmark.optimizedMedianMs.toFixed(2)} ms${
+                hasVerifiedSpeedup ? ` (${opt.benchmark.speedupFactor!.toFixed(2)}x)` : ''
+              }`
             : '',
         ]
           .filter(Boolean)

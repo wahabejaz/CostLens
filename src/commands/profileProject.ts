@@ -1,65 +1,102 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { correlateFindings } from '../core/correlation';
-import { ScannedFileInfo } from '../core/findings';
+import { CostFinding, ScannedFileInfo } from '../core/findings';
 import { generateOptimizationSuggestions } from '../core/optimizationEngine';
 import { runCppRuntimeProfiler } from '../integrations/cpp/cppRuntimeProfiler';
 import { ProfilerMode, runPythonRuntimeProfiler } from '../integrations/python/pythonRuntimeProfiler';
 import { detectCppToolchain, detectPythonToolchain } from '../integrations/toolManager';
 import { resolveSafePath } from '../security/pathValidator';
+import { parseCliArgs } from '../utils/cliArgs';
 import { Logger } from '../utils/logger';
 import { WorkspaceStateStore } from '../utils/workspaceState';
 import { runAnalyzeProjectCommand } from './analyzeProject';
 import { runScanProjectCommand } from './scanProject';
 
+export { parseCliArgs };
+
 /**
- * Splits a CLI argument string into an argv array without invoking a shell.
+ * Preserves prior candidate edits and benchmark verification metadata across
+ * re-profiling runs so regenerating optimization suggestions does not silently
+ * discard user candidate edits or verified benchmark measurements.
  */
-export function parseCliArgs(rawInput: string): string[] {
-  const args: string[] = [];
-  let current = '';
-  let quoteChar: '"' | "'" | null = null;
-  let escaping = false;
+export function preserveOptimizationStateAcrossProfiling(
+  previousFindings: readonly CostFinding[],
+  nextFindings: readonly CostFinding[]
+): CostFinding[] {
+  const byId = new Map<string, CostFinding>();
+  const byComposite = new Map<string, CostFinding>();
+  const byFnCategory = new Map<string, CostFinding>();
 
-  for (const ch of rawInput.trim()) {
-    if (escaping) {
-      current += ch;
-      escaping = false;
+  const hasPreservableState = (f: CostFinding): boolean => {
+    const opt = f.optimization;
+    if (!opt) {
+      return false;
+    }
+    return Boolean(
+      opt.candidateCode !== undefined ||
+        opt.candidateFilePath !== undefined ||
+        opt.benchmark !== undefined ||
+        opt.correctnessStatus !== 'unverified' ||
+        opt.correctnessDetails !== undefined
+    );
+  };
+
+  for (const prev of previousFindings) {
+    if (!hasPreservableState(prev)) {
       continue;
     }
-    if (ch === '\\' && quoteChar !== "'") {
-      escaping = true;
-      continue;
-    }
-    if (quoteChar) {
-      if (ch === quoteChar) {
-        quoteChar = null;
-      } else {
-        current += ch;
-      }
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quoteChar = ch;
-      continue;
-    }
-    if (/\s/.test(ch)) {
-      if (current.length > 0) {
-        args.push(current);
-        current = '';
-      }
-      continue;
-    }
-    current += ch;
+    byId.set(prev.id, prev);
+    const resolved = path.resolve(prev.filePath);
+    byComposite.set(
+      `${resolved}::${prev.functionName ?? ''}::${prev.category}::${prev.optimization!.ruleId}`,
+      prev
+    );
+    byFnCategory.set(
+      `${resolved}::${prev.functionName ?? ''}::${prev.category}`,
+      prev
+    );
   }
 
-  if (escaping) {
-    current += '\\';
-  }
-  if (current.length > 0) {
-    args.push(current);
-  }
-  return args;
+  return nextFindings.map((next) => {
+    if (!next.optimization) {
+      return next;
+    }
+    const resolved = path.resolve(next.filePath);
+    const match =
+      byId.get(next.id) ??
+      byComposite.get(
+        `${resolved}::${next.functionName ?? ''}::${next.category}::${next.optimization.ruleId}`
+      ) ??
+      byFnCategory.get(
+        `${resolved}::${next.functionName ?? ''}::${next.category}`
+      );
+    if (!match?.optimization) {
+      return next;
+    }
+
+    const prevOpt = match.optimization;
+    return {
+      ...next,
+      optimization: {
+        ...next.optimization,
+        ...(prevOpt.editPreview && prevOpt.candidateCode !== undefined
+          ? { editPreview: prevOpt.editPreview }
+          : {}),
+        ...(prevOpt.candidateCode !== undefined
+          ? { candidateCode: prevOpt.candidateCode }
+          : {}),
+        ...(prevOpt.candidateFilePath !== undefined
+          ? { candidateFilePath: prevOpt.candidateFilePath }
+          : {}),
+        correctnessStatus: prevOpt.correctnessStatus,
+        ...(prevOpt.correctnessDetails !== undefined
+          ? { correctnessDetails: prevOpt.correctnessDetails }
+          : {}),
+        ...(prevOpt.benchmark !== undefined ? { benchmark: prevOpt.benchmark } : {}),
+      },
+    };
+  });
 }
 
 async function selectProfilingEntrypoint(
@@ -278,7 +315,8 @@ export async function runProfileProjectCommand(
           }
 
           const snapshot = store.getSnapshot();
-          const staticFindings = snapshot.findings.filter(
+          const previousFindings = snapshot.findings;
+          const staticFindings = previousFindings.filter(
             (f) => f.correlation?.status !== 'runtime-only'
           );
 
@@ -286,9 +324,13 @@ export async function runProfileProjectCommand(
             bottleneckCpuThresholdPercent: cpuThreshold,
             staticFunctions: snapshot.analysisSummary?.functions,
           });
-          const optimizedFindings = generateOptimizationSuggestions(correlated.findings, {
+          const regenerated = generateOptimizationSuggestions(correlated.findings, {
             rootPath: scanSummary.rootPath,
           });
+          const optimizedFindings = preserveOptimizationStateAcrossProfiling(
+            previousFindings,
+            regenerated
+          );
 
           return {
             pythonToolchain,

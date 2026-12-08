@@ -545,9 +545,18 @@ export function renderOptimizationComparisonReportHtml(
             const optTime = b
               ? `${formatMsForHtml(b.optimizedMedianMs)}<div class="muted">&plusmn; ${formatMsForHtml(b.optimizedStdDevMs)}</div>`
               : 'N/A';
-            const speedupCell = b
-              ? `<strong>${b.speedupFactor.toFixed(2)}x</strong><div class="muted">${b.runs} runs (${b.warmupRuns} warmup)</div>`
-              : 'N/A';
+            const hasVerifiedSpeedup =
+              c.correctnessStatus === 'passed' &&
+              b !== undefined &&
+              typeof b.speedupFactor === 'number' &&
+              Number.isFinite(b.speedupFactor);
+            const speedupCell = hasVerifiedSpeedup
+              ? `<strong>${b!.speedupFactor!.toFixed(2)}x</strong><div class="muted">${b!.runs} runs (${b!.warmupRuns} warmup)</div>`
+              : c.correctnessStatus === 'failed'
+                ? '<span class="muted">Blocked (failed)</span>'
+                : b
+                  ? `<span class="muted">Unverified</span><div class="muted">${b.runs} runs (${b.warmupRuns} warmup)</div>`
+                  : 'N/A';
             const memCell = b
               ? `${escapeHtml(formatMemoryDeltaForHtml(b.memoryDeltaBytes))}<div class="muted">${escapeHtml(formatBytesForHtml(b.originalPeakMemoryBytes))} &rarr; ${escapeHtml(formatBytesForHtml(b.optimizedPeakMemoryBytes))}</div>`
               : 'N/A';

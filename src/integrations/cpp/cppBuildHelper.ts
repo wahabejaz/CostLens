@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { isPathInsideRoot } from '../../security/pathValidator';
+import { parseCliArgs } from '../../utils/cliArgs';
 import { CppCompilerSpec } from '../toolManager';
 
 export interface CompileCommandInfo {
@@ -36,49 +37,6 @@ const CPP_STAGE_EXTS = new Set([
   '.hxx',
   '.h++',
 ]);
-
-function splitCommandLineArgs(command: string): string[] {
-  const args: string[] = [];
-  let current = '';
-  let quote: '"' | "'" | null = null;
-  let escaping = false;
-
-  for (const ch of command.trim()) {
-    if (escaping) {
-      current += ch;
-      escaping = false;
-      continue;
-    }
-    if (ch === '\\' && quote !== "'") {
-      escaping = true;
-      continue;
-    }
-    if (quote) {
-      if (ch === quote) {
-        quote = null;
-      } else {
-        current += ch;
-      }
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      continue;
-    }
-    if (/\s/.test(ch)) {
-      if (current.length > 0) {
-        args.push(current);
-        current = '';
-      }
-      continue;
-    }
-    current += ch;
-  }
-  if (current.length > 0) {
-    args.push(current);
-  }
-  return args;
-}
 
 function extractCompilerFlagsFromTokens(
   tokens: readonly string[],
@@ -196,7 +154,7 @@ export async function parseCompileCommandsJson(
     const tokens: string[] = Array.isArray(rec.arguments)
       ? rec.arguments.filter((t): t is string => typeof t === 'string')
       : typeof rec.command === 'string'
-        ? splitCommandLineArgs(rec.command)
+        ? parseCliArgs(rec.command)
         : [];
 
     const { flags, includeFlags } = extractCompilerFlagsFromTokens(tokens, baseDir);
@@ -480,7 +438,8 @@ export function translateFlagForMsvc(flag: string): string | undefined {
 }
 
 /**
- * Formats compiler arguments cleanly for `clang++`, `g++`, or MSVC `cl.exe`.
+ * Formats compiler arguments cleanly for `clang++`, `g++`, or MSVC `cl.exe`,
+ * translating library search paths (`/LIBPATH:` vs `-L`) and `.lib` vs `-l` flags.
  */
 export function buildCppCompileArgs(options: {
   compiler: CppCompilerSpec;
@@ -490,14 +449,54 @@ export function buildCppCompileArgs(options: {
   outputExe: string;
   objDir?: string;
   extraFlags?: readonly string[];
+  libraryDirs?: readonly string[];
+  libraries?: readonly string[];
 }): string[] {
-  const { compiler, compileFlags, sources, includeDirs, outputExe, objDir, extraFlags } = options;
+  const {
+    compiler,
+    compileFlags,
+    sources,
+    includeDirs,
+    outputExe,
+    objDir,
+    extraFlags,
+    libraryDirs,
+    libraries,
+  } = options;
   const uniqueIncludes = Array.from(new Set(includeDirs.map((d) => path.resolve(d))));
+  const uniqueLibDirs = Array.from(new Set((libraryDirs ?? []).map((d) => path.resolve(d))));
+  const libList = [...(libraries ?? [])];
 
   if (compiler.kind === 'cl') {
-    const translated = [...compileFlags, ...(extraFlags ?? [])]
-      .map(translateFlagForMsvc)
-      .filter((f): f is string => Boolean(f));
+    const msvcLinkArgs: string[] = [];
+    const translated: string[] = [];
+    for (const flag of [...compileFlags, ...(extraFlags ?? [])]) {
+      if (flag === '-lpthread' || flag === '-pthread') {
+        continue;
+      }
+      if (flag.startsWith('-L') && flag.length > 2) {
+        uniqueLibDirs.push(path.resolve(flag.slice(2)));
+        continue;
+      }
+      if (flag.startsWith('/LIBPATH:')) {
+        uniqueLibDirs.push(path.resolve(flag.slice(9)));
+        continue;
+      }
+      if (flag.startsWith('-l') && flag.length > 2) {
+        const lib = flag.slice(2);
+        libList.push(lib.endsWith('.lib') ? lib : `${lib}.lib`);
+        continue;
+      }
+      if (flag.toLowerCase().endsWith('.lib')) {
+        libList.push(flag);
+        continue;
+      }
+      const mapped = translateFlagForMsvc(flag);
+      if (mapped) {
+        translated.push(mapped);
+      }
+    }
+
     const args = ['/nologo', '/EHsc', ...translated];
     if (!args.some((a) => a.startsWith('/std:'))) {
       args.push('/std:c++17');
@@ -516,6 +515,16 @@ export function buildCppCompileArgs(options: {
       }
     }
     args.push(`/Fe${outputExe}`, ...sources);
+
+    for (const libDir of Array.from(new Set(uniqueLibDirs))) {
+      msvcLinkArgs.push(`/LIBPATH:${libDir}`);
+    }
+    for (const lib of Array.from(new Set(libList))) {
+      msvcLinkArgs.push(lib.endsWith('.lib') ? lib : `${lib}.lib`);
+    }
+    if (msvcLinkArgs.length > 0) {
+      args.push('/link', ...msvcLinkArgs);
+    }
     return args;
   }
 
@@ -524,6 +533,13 @@ export function buildCppCompileArgs(options: {
     args.push('-I', dir);
   }
   args.push(...sources, '-o', outputExe);
+  for (const libDir of uniqueLibDirs) {
+    args.push(`-L${libDir}`);
+  }
+  for (const lib of Array.from(new Set(libList))) {
+    const clean = lib.endsWith('.lib') ? lib.slice(0, -4) : lib;
+    args.push(`-l${clean}`);
+  }
   return args;
 }
 
