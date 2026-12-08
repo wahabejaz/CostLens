@@ -93,7 +93,7 @@ export interface BenchmarkMetrics {
   optimizedStdDevMs?: number;
   originalPeakMemoryBytes?: number;
   optimizedPeakMemoryBytes?: number;
-  speedupFactor: number;
+  speedupFactor?: number;
   memoryDeltaBytes?: number;
   originalSamplesMs?: number[];
   optimizedSamplesMs?: number[];

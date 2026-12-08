@@ -12,10 +12,10 @@ import { CostFinding, ScannedFileInfo } from '../core/findings';
 import { rankOptimizationFindings } from '../core/optimizationEngine';
 import { detectCppToolchain, detectPythonToolchain } from '../integrations/toolManager';
 import { resolveSafePath } from '../security/pathValidator';
+import { parseCliArgs } from '../utils/cliArgs';
 import { Logger } from '../utils/logger';
 import { WorkspaceStateStore } from '../utils/workspaceState';
 import { runAnalyzeProjectCommand } from './analyzeProject';
-import { parseCliArgs } from './profileProject';
 
 export interface BenchmarkWorkloadSelection {
   entryFile?: string;
@@ -50,7 +50,10 @@ export async function resolveBenchmarkWorkload(
   pythonFiles: readonly ScannedFileInfo[],
   targetFinding?: CostFinding
 ): Promise<BenchmarkWorkloadSelection | undefined> {
-  const config = vscode.workspace.getConfiguration('costlens');
+  const config = vscode.workspace.getConfiguration(
+    'costlens',
+    vscode.Uri.file(targetFinding?.filePath ?? rootPath)
+  );
   const configuredEntry = config.get<string>('profilingEntryFile', '').trim();
   const configuredArgs = config.get<string[]>('profilingArgs', []);
 
@@ -183,17 +186,22 @@ export function formatBenchmarkSummaryToast(
 ): string {
   const status = result.correctnessStatus.toUpperCase();
   const label = finding.functionName ?? finding.relativePath;
-  if (!result.benchmark) {
+  if (!result.benchmark || result.correctnessStatus === 'failed') {
     return `CostLens Benchmark [${status}] for ${label}: ${result.correctnessDetails}`;
   }
   const b = result.benchmark;
+  const hasVerifiedSpeedup =
+    result.correctnessStatus === 'passed' &&
+    typeof b.speedupFactor === 'number' &&
+    Number.isFinite(b.speedupFactor);
+  const speedupNote = hasVerifiedSpeedup ? ` (${b.speedupFactor!.toFixed(2)}x)` : ' (unverified)';
   const memNote =
     b.memoryDeltaBytes !== undefined
       ? ` | Mem delta: ${b.memoryDeltaBytes >= 0 ? '+' : ''}${(b.memoryDeltaBytes / 1024).toFixed(1)} KiB`
       : '';
   return (
-    `CostLens [${status}] ${label}: ${b.originalMedianMs.toFixed(2)} ms → ${b.optimizedMedianMs.toFixed(2)} ms ` +
-    `(${b.speedupFactor.toFixed(2)}x)${memNote}`
+    `CostLens [${status}] ${label}: ${b.originalMedianMs.toFixed(2)} ms → ${b.optimizedMedianMs.toFixed(2)} ms` +
+    `${speedupNote}${memNote}`
   );
 }
 
@@ -213,9 +221,10 @@ export async function executeBenchmarkForFinding(
     return undefined;
   }
 
-  const config = vscode.workspace.getConfiguration('costlens');
+  const config = vscode.workspace.getConfiguration('costlens', vscode.Uri.file(finding.filePath));
   const configuredPythonPath = config.get<string>('pythonPath', '');
   const configuredCppCompiler = config.get<string>('cppCompilerPath', '');
+  const configuredGoogleBenchmark = config.get<string>('googleBenchmarkPath', '');
   const cppCompileFlags = config.get<string[]>('cppCompileFlags', ['-O2', '-std=c++17']);
   const timeoutMs = config.get<number>('executionTimeoutMs', 30000);
   const runs = config.get<number>('benchmarkRuns', 7);
@@ -240,6 +249,7 @@ export async function executeBenchmarkForFinding(
         (await detectCppToolchain({
           rootPath,
           configuredCompilerPath: configuredCppCompiler,
+          configuredGoogleBenchmarkPath: configuredGoogleBenchmark,
           timeoutMs,
         }))
       : undefined;
@@ -432,9 +442,10 @@ export async function runBenchmarkOptimizationCommand(
   }
 
   // Batch benchmarking
-  const config = vscode.workspace.getConfiguration('costlens');
+  const config = vscode.workspace.getConfiguration('costlens', vscode.Uri.file(scanSummary.rootPath));
   const configuredPythonPath = config.get<string>('pythonPath', '');
   const configuredCppCompiler = config.get<string>('cppCompilerPath', '');
+  const configuredGoogleBenchmark = config.get<string>('googleBenchmarkPath', '');
   const cppCompileFlags = config.get<string[]>('cppCompileFlags', ['-O2', '-std=c++17']);
   const timeoutMs = config.get<number>('executionTimeoutMs', 30000);
   const runs = config.get<number>('benchmarkRuns', 7);
@@ -457,6 +468,7 @@ export async function runBenchmarkOptimizationCommand(
       (await detectCppToolchain({
         rootPath: scanSummary.rootPath,
         configuredCompilerPath: configuredCppCompiler,
+        configuredGoogleBenchmarkPath: configuredGoogleBenchmark,
         timeoutMs,
       }))
     : undefined;
