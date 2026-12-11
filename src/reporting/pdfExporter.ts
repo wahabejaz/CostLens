@@ -84,7 +84,8 @@ function getChromiumCandidates(plat: NodeJS.Platform): Array<{ command: string; 
  */
 export async function discoverPdfRenderer(
   platformOverride?: NodeJS.Platform,
-  existsFn: (p: string) => boolean = fs.existsSync
+  existsFn: (p: string) => boolean = fs.existsSync,
+  runProcessFn: typeof runProcess = runProcess
 ): Promise<PdfRendererSpec | null> {
   const plat = platformOverride ?? process.platform;
 
@@ -97,7 +98,7 @@ export async function discoverPdfRenderer(
       continue;
     }
     try {
-      const probe = await runProcess(cand.command, ['--version'], { timeoutMs: 3000 });
+      const probe = await runProcessFn(cand.command, ['--version'], { timeoutMs: 3000 });
       if (probe.exitCode === 0 && !probe.timedOut) {
         return { kind: 'chromium', command: cand.command, displayName: cand.displayName };
       }
@@ -107,7 +108,7 @@ export async function discoverPdfRenderer(
   }
 
   try {
-    const weasy = await runProcess('weasyprint', ['--version'], { timeoutMs: 3000 });
+    const weasy = await runProcessFn('weasyprint', ['--version'], { timeoutMs: 3000 });
     if (weasy.exitCode === 0 && !weasy.timedOut) {
       return { kind: 'weasyprint', command: 'weasyprint', displayName: 'WeasyPrint' };
     }
@@ -127,11 +128,16 @@ export async function exportHtmlToPdf(options: {
   outputPdfPath: string;
   timeoutMs?: number;
   renderer?: PdfRendererSpec | null;
+  runProcessFn?: typeof runProcess;
+  tempRootDir?: string;
 }): Promise<PdfExportResult> {
-  const timeoutMs = options.timeoutMs ?? 30000;
+  const timeoutMs = options.timeoutMs ?? 20000;
   const outputPdfPath = path.resolve(options.outputPdfPath);
+  const runProc = options.runProcessFn ?? runProcess;
   const renderer =
-    options.renderer !== undefined ? options.renderer : await discoverPdfRenderer();
+    options.renderer !== undefined
+      ? options.renderer
+      : await discoverPdfRenderer(undefined, fs.existsSync, runProc);
 
   if (!renderer) {
     return {
@@ -143,12 +149,17 @@ export async function exportHtmlToPdf(options: {
     };
   }
 
-  const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'costlens-pdf-'));
+  const tempParent = options.tempRootDir ? path.resolve(options.tempRootDir) : os.tmpdir();
+  const tmpDir = await fs.promises.mkdtemp(path.join(tempParent, 'costlens-pdf-'));
   const tmpHtmlPath = path.join(tmpDir, 'report.html');
   const tmpPdfPath = path.join(tmpDir, 'report.pdf');
+  const userDataDir = path.join(tmpDir, 'browser-profile');
 
   try {
     await fs.promises.writeFile(tmpHtmlPath, options.htmlContent, 'utf8');
+    if (renderer.kind === 'chromium') {
+      await fs.promises.mkdir(userDataDir, { recursive: true });
+    }
 
     const args =
       renderer.kind === 'chromium'
@@ -156,12 +167,13 @@ export async function exportHtmlToPdf(options: {
             '--headless',
             '--disable-gpu',
             '--no-pdf-header-footer',
+            `--user-data-dir=${userDataDir}`,
             `--print-to-pdf=${tmpPdfPath}`,
             pathToFileURL(tmpHtmlPath).toString(),
           ]
         : [tmpHtmlPath, tmpPdfPath];
 
-    const res = await runProcess(renderer.command, args, {
+    const res = await runProc(renderer.command, args, {
       timeoutMs,
       maxOutputBytes: 1024 * 1024,
     });

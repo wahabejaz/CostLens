@@ -41,7 +41,8 @@ export async function savePdfReportWithDialog(
   rootPath: string,
   defaultFileName: string,
   standaloneHtml: string,
-  saveLabel = 'Export CostLens Report (PDF)'
+  saveLabel = 'Export CostLens Report (PDF)',
+  pdfExporterFn: typeof exportHtmlToPdf = exportHtmlToPdf
 ): Promise<boolean> {
   const defaultUri = vscode.Uri.file(path.join(rootPath, defaultFileName));
   const saveUri = await vscode.window.showSaveDialog({
@@ -60,7 +61,7 @@ export async function savePdfReportWithDialog(
       cancellable: false,
     },
     () =>
-      exportHtmlToPdf({
+      pdfExporterFn({
         htmlContent: standaloneHtml,
         outputPdfPath: saveUri.fsPath,
       })
