@@ -1,4 +1,7 @@
 import * as assert from 'assert';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import Module = require('module');
 import { CostFinding, ProjectScanSummary, RuntimeProfilingSummary, StaticAnalysisSummary } from '../../src/core/findings';
 import { WorkspaceStateStore } from '../../src/utils/workspaceState';
@@ -15,6 +18,11 @@ let mockOpenDocs: Array<{
   save: () => Promise<boolean>;
 }> = [];
 let nextInfoResponse: string | undefined;
+let nextWarningResponse: string | undefined;
+let nextErrorResponse: string | undefined;
+let nextSaveDialogUri: { fsPath: string } | undefined;
+let nextQuickPickItem: unknown;
+let warningMessagesShown: string[] = [];
 let errorMessagesShown: Array<{ message: string; buttons: string[] }> = [];
 let getConfigurationCalls: Array<{ section: string; scopePath?: string }> = [];
 let applyEditCalls: unknown[] = [];
@@ -171,13 +179,19 @@ const vscodeMock = {
     },
     createTextEditorDecorationType: () => ({ dispose: () => {} }),
     onDidChangeActiveTextEditor: () => ({ dispose: () => {} }),
-    showWarningMessage: () => Promise.resolve(undefined),
+    showWarningMessage: (message: string) => {
+      warningMessagesShown.push(message);
+      return Promise.resolve(nextWarningResponse);
+    },
     showInformationMessage: () => Promise.resolve(nextInfoResponse),
     showErrorMessage: (message: string, ...buttons: string[]) => {
       errorMessagesShown.push({ message, buttons });
-      return Promise.resolve(undefined);
+      return Promise.resolve(nextErrorResponse);
     },
-    showQuickPick: () => Promise.resolve(undefined),
+    showQuickPick: (items: unknown[]) =>
+      Promise.resolve(nextQuickPickItem ?? items[0]),
+    showSaveDialog: () => Promise.resolve(nextSaveDialogUri),
+    withProgress: async (_opts: unknown, task: () => Promise<unknown>) => task(),
   },
   commands: {
     registerCommand: (id: string, cb: (...args: unknown[]) => unknown) => {
@@ -204,6 +218,7 @@ import {
   formatBenchmarkSummaryToast,
   resolveBenchmarkWorkload,
 } from '../../src/commands/benchmarkOptimization';
+import { runExportReportPdfCommand } from '../../src/commands/generateReport';
 import {
   buildTargetedWorkspaceEdit,
   CostLensCandidateContentProvider,
@@ -216,6 +231,7 @@ import { CostLensCodeActionProvider } from '../../src/providers/codeActionProvid
 import { CostLensCodeLensProvider } from '../../src/providers/codeLensProvider';
 import { CostLensDiagnosticsProvider } from '../../src/providers/diagnosticsProvider';
 import { CostLensHoverProvider } from '../../src/providers/hoverProvider';
+import { savePdfReportWithDialog } from '../../src/providers/reportWebview';
 import { DashboardTreeProvider, FindingsTreeProvider } from '../../src/providers/treeViewProvider';
 import { parseCliArgs } from '../../src/utils/cliArgs';
 
@@ -352,7 +368,7 @@ describe('VS Code Providers & Extension Activation', () => {
     diagProvider.dispose();
   });
 
-  it('activates extension and registers all Phase 1, Phase 2, and Phase 3 commands', () => {
+  it('activates extension and registers all Phase 1–7 commands including benchmarking and PDF export', () => {
     registeredCommands.clear();
     registeredTreeViews.clear();
 
@@ -368,6 +384,9 @@ describe('VS Code Providers & Extension Activation', () => {
     assert.ok(registeredCommands.has('costlens.generatePostReport'));
     assert.ok(registeredCommands.has('costlens.optimizeFunction'));
     assert.ok(registeredCommands.has('costlens.editCandidate'));
+    assert.ok(registeredCommands.has('costlens.benchmarkOptimization'));
+    assert.ok(registeredCommands.has('costlens.generateComparisonReport'));
+    assert.ok(registeredCommands.has('costlens.exportReportPdf'));
     assert.ok(registeredCommands.has('costlens.refreshDashboard'));
     assert.ok(registeredCommands.has('costlens.clearResults'));
     assert.ok(registeredCommands.has('costlens.openSettings'));
@@ -1081,5 +1100,110 @@ describe('VS Code Providers & Extension Activation', () => {
 
     mockOpenDocs = [];
     candidateProvider.dispose();
+  });
+
+  it('wires Dashboard PDF action and executes PDF export command with HTML fallback on renderer failure', async () => {
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'costlens-pdf-cmd-'));
+    try {
+      const store = new WorkspaceStateStore();
+      const dashboard = new DashboardTreeProvider(store);
+      const silentLogger = { info: () => {}, warn: () => {}, error: () => {} };
+
+      const rootItems = dashboard.getChildren();
+      const actionsGroup = rootItems.find((i) => i.label === 'Actions');
+      assert.ok(actionsGroup);
+      const actionItems = dashboard.getChildren(actionsGroup);
+      const pdfAction = actionItems.find((i) => i.command?.command === 'costlens.exportReportPdf');
+      assert.ok(pdfAction, 'Dashboard Actions must include Export Report as PDF');
+
+      store.setScanResult({
+        projectName: 'DemoPdf',
+        rootPath: tmpRoot,
+        languageMode: 'python',
+        scannedAt: '2026-12-11T00:00:00.000Z',
+        durationMs: 10,
+        totalFilesScanned: 1,
+        totalLinesOfCode: 10,
+        pythonFileCount: 1,
+        cppFileCount: 0,
+        files: [],
+        detectedConfigs: [],
+        dependencies: [],
+        skippedFiles: [],
+        excludedCount: 0,
+        cancelled: false,
+      });
+      store.setAnalysisResult(
+        {
+          analyzedAt: '2026-12-11T00:00:01.000Z',
+          durationMs: 12,
+          filesAnalyzed: 1,
+          functionsAnalyzed: 1,
+          classesFound: 0,
+          complexityDistribution: { 'O(n)': 1 },
+          highPriorityCount: 0,
+          cpuConcernsCount: 0,
+          memoryConcernsCount: 0,
+          optimizationOpportunitiesCount: 0,
+          functions: [],
+          parseErrors: [],
+          limitations: [],
+        },
+        []
+      );
+
+      // 1. Cancelled save dialog returns false cleanly
+      nextSaveDialogUri = undefined;
+      const cancelledRes = await runExportReportPdfCommand(store, silentLogger, '/ext', async () => ({
+        ok: true,
+      }));
+      assert.strictEqual(cancelledRes, false);
+
+      // 2. Successful PDF export via mocked exporter
+      const pdfTarget = path.join(tmpRoot, 'exported.pdf');
+      nextSaveDialogUri = { fsPath: pdfTarget };
+      const okRes = await runExportReportPdfCommand(store, silentLogger, '/ext', async (opts) => {
+        assert.strictEqual(opts.outputPdfPath, pdfTarget);
+        assert.ok(opts.htmlContent.includes('Pre-Execution Cost Report'));
+        return { ok: true, outputPath: pdfTarget, renderer: 'Mock Renderer' };
+      });
+      assert.strictEqual(okRes, true);
+
+      // 3. Failure prompts 'Export HTML Instead' and writes standalone HTML fallback
+      const fallbackHtmlPath = path.join(tmpRoot, 'fallback.html');
+      errorMessagesShown = [];
+      nextErrorResponse = 'Export HTML Instead';
+      let dialogCall = 0;
+      vscodeMock.window.showSaveDialog = () => {
+        dialogCall++;
+        return Promise.resolve({ fsPath: dialogCall === 1 ? pdfTarget : fallbackHtmlPath });
+      };
+      const failFallbackRes = await savePdfReportWithDialog(
+        tmpRoot,
+        'report.pdf',
+        '<html><body>Fallback HTML</body></html>',
+        'Export PDF',
+        async () => ({
+          ok: false,
+          reason: 'No headless browser installed',
+          installHint: 'Install Edge or Chrome',
+        })
+      );
+      assert.strictEqual(failFallbackRes, false);
+      assert.ok(
+        errorMessagesShown.some((e) => e.buttons.includes('Export HTML Instead')),
+        'Error prompt should offer HTML fallback button'
+      );
+      const writtenHtml = await fs.promises.readFile(fallbackHtmlPath, 'utf8');
+      assert.ok(writtenHtml.includes('Fallback HTML'));
+    } finally {
+      nextSaveDialogUri = undefined;
+      nextErrorResponse = undefined;
+      nextQuickPickItem = undefined;
+      warningMessagesShown = [];
+      errorMessagesShown = [];
+      vscodeMock.window.showSaveDialog = () => Promise.resolve(nextSaveDialogUri);
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
   });
 });
