@@ -285,13 +285,119 @@ function extractFunctionsFromMaskedSource(
   return { functions, classesCount };
 }
 
+function extractFunctionParametersText(signatureText: string, qualifiedName: string): string {
+  const escapedQualified = qualifiedName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const headerRe = new RegExp(`(?:^|[^A-Za-z0-9_~:])${escapedQualified}\\s*\\(`);
+  const match = headerRe.exec(signatureText);
+  if (!match) {
+    return '';
+  }
+  const openParenIdx = signatureText.indexOf('(', match.index);
+  if (openParenIdx === -1) {
+    return '';
+  }
+
+  let depth = 0;
+  for (let i = openParenIdx; i < signatureText.length; i++) {
+    const ch = signatureText[i];
+    if (ch === '(') {
+      depth++;
+    } else if (ch === ')') {
+      depth--;
+      if (depth === 0) {
+        return signatureText.slice(openParenIdx + 1, i);
+      }
+    }
+  }
+  return '';
+}
+
+function splitTopLevelCppParams(paramsText: string): string[] {
+  const masked = stripCommentsAndStringsPreservingLines(paramsText);
+  const params: string[] = [];
+  let angleDepth = 0;
+  let parenDepth = 0;
+  let start = 0;
+
+  for (let i = 0; i < masked.length; i++) {
+    const ch = masked[i];
+    if (ch === '<') {
+      angleDepth++;
+    } else if (ch === '>' && angleDepth > 0) {
+      angleDepth--;
+    } else if (ch === '(') {
+      parenDepth++;
+    } else if (ch === ')' && parenDepth > 0) {
+      parenDepth--;
+    } else if (ch === ',' && angleDepth === 0 && parenDepth === 0) {
+      params.push(masked.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+
+  const tail = masked.slice(start).trim();
+  if (tail) {
+    params.push(tail);
+  }
+  return params;
+}
+
+function hasTopLevelRefOrPointer(paramDecl: string): boolean {
+  let angleDepth = 0;
+  let parenDepth = 0;
+  for (let i = 0; i < paramDecl.length; i++) {
+    const ch = paramDecl[i];
+    if (ch === '<') {
+      angleDepth++;
+    } else if (ch === '>' && angleDepth > 0) {
+      angleDepth--;
+    } else if (ch === '(') {
+      parenDepth++;
+    } else if (ch === ')' && parenDepth > 0) {
+      parenDepth--;
+    } else if (ch === '=' && angleDepth === 0 && parenDepth === 0) {
+      break;
+    } else if ((ch === '&' || ch === '*') && angleDepth === 0 && parenDepth === 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function stripDefaultValue(paramDecl: string): string {
+  let angleDepth = 0;
+  let parenDepth = 0;
+  for (let i = 0; i < paramDecl.length; i++) {
+    const ch = paramDecl[i];
+    if (ch === '<') {
+      angleDepth++;
+    } else if (ch === '>' && angleDepth > 0) {
+      angleDepth--;
+    } else if (ch === '(') {
+      parenDepth++;
+    } else if (ch === ')' && parenDepth > 0) {
+      parenDepth--;
+    } else if (ch === '=' && angleDepth === 0 && parenDepth === 0) {
+      return paramDecl.slice(0, i).trim();
+    }
+  }
+  return paramDecl.trim();
+}
+
+const LINEAR_STL_ALGO_REGEX =
+  /(?:^|[^.\w>])(std::(?:find_if_not|find_if|find|count_if|count|search))\s*\(/g;
+
 function estimateComplexityFromCppStats(opts: {
   maxLoopDepth: number;
+  linearStlEffectiveDepth?: number;
   isRecursive: boolean;
   recursiveCallsCount: number;
   hasLogarithmicStep: boolean;
   hasSortCall: boolean;
 }): { time: string; space: string; confidence: ConfidenceLevel; reason: string } {
+  const stlDepth = opts.linearStlEffectiveDepth ?? 0;
+  const effectiveDepth = Math.max(opts.maxLoopDepth, stlDepth);
+
   if (opts.isRecursive && opts.recursiveCallsCount >= 2) {
     return {
       time: 'O(2^n)',
@@ -300,20 +406,26 @@ function estimateComplexityFromCppStats(opts: {
       reason: 'Multiple recursive calls per invocation suggest exponential branching unless memoized.',
     };
   }
-  if (opts.maxLoopDepth >= 3) {
+  if (effectiveDepth >= 3) {
+    const stlEscalated = stlDepth >= 3 && opts.maxLoopDepth < effectiveDepth;
     return {
-      time: `O(n^${opts.maxLoopDepth})`,
+      time: `O(n^${effectiveDepth})`,
       space: 'O(1)',
       confidence: 'medium',
-      reason: `Static loop nesting depth ${opts.maxLoopDepth} detected; actual bound depends on runtime container sizes.`,
+      reason: stlEscalated
+        ? `Nested loops (depth ${opts.maxLoopDepth}) combined with an inner linear STL scan yield estimated O(n^${effectiveDepth}) scaling.`
+        : `Static loop nesting depth ${effectiveDepth} detected; actual bound depends on runtime container sizes.`,
     };
   }
-  if (opts.maxLoopDepth === 2) {
+  if (effectiveDepth === 2) {
+    const stlEscalated = stlDepth === 2 && opts.maxLoopDepth === 1;
     return {
       time: 'O(n^2)',
       space: 'O(1)',
       confidence: 'medium',
-      reason: 'Two nested loops detected; quadratic scaling assumed when bounds depend on input size.',
+      reason: stlEscalated
+        ? 'Linear STL scan (std::find/std::count/std::search) inside a loop yields quadratic scaling.'
+        : 'Two nested loops detected; quadratic scaling assumed when bounds depend on input size.',
     };
   }
   if (opts.hasSortCall || (opts.isRecursive && opts.hasLogarithmicStep)) {
@@ -332,12 +444,15 @@ function estimateComplexityFromCppStats(opts: {
       reason: 'Loop updates index multiplicatively/divisively (binary-search style).',
     };
   }
-  if (opts.maxLoopDepth === 1 || opts.isRecursive) {
+  if (effectiveDepth === 1 || opts.isRecursive) {
     return {
       time: 'O(n)',
       space: opts.isRecursive ? 'O(n)' : 'O(1)',
       confidence: 'medium',
-      reason: 'Single loop or linear recursion detected.',
+      reason:
+        stlDepth === 1 && opts.maxLoopDepth === 0
+          ? 'Linear STL scan (std::find/std::count/std::search) scales linearly with range length.'
+          : 'Single loop or linear recursion detected.',
     };
   }
   return {
@@ -393,27 +508,34 @@ export function analyzeCppSourceStructurally(
     const bodyRaw = rawSource.slice(fn.bodyStartIdx, fn.bodyEndIdx + 1);
     const bodyMasked = masked.slice(fn.bodyStartIdx, fn.bodyEndIdx + 1);
 
-    // Track brace-based loop depth across function lines
+    // Track brace-based loop depth and enclosing loop depth per line
     let loopCount = 0;
     let maxLoopDepth = 0;
+    let maxLinearStlLoopDepth = 0;
+    let hasTopLevelLinearStl = false;
     const braceLoopStack: boolean[] = [];
     let pendingLoopBrace = false;
 
     const fnLinesMasked = findMatchingLinesInRange(maskedLines, fn.startLine, fn.endLine);
     const fnLinesRaw = findMatchingLinesInRange(rawLines, fn.startLine, fn.endLine);
+    const lineLoopDepths: number[] = new Array(fnLinesMasked.length).fill(0);
 
     let firstNestedLoopLine: number | undefined;
 
-    for (const { lineNum, text } of fnLinesMasked) {
-      const hasLoopHeader = /\b(?:for|while)\s*\(/.test(text) || /\bdo\s*\{/.test(text);
+    for (let idx = 0; idx < fnLinesMasked.length; idx++) {
+      const { lineNum, text } = fnLinesMasked[idx];
+      const loopHeaderMatch = /\b(?:for|while)\s*\(/.exec(text) || /\bdo\s*\{/.exec(text);
+      const hasLoopHeader = loopHeaderMatch !== null;
       if (hasLoopHeader) {
         loopCount++;
         pendingLoopBrace = true;
       }
 
+      let openingBraces = 0;
       for (let i = 0; i < text.length; i++) {
         const ch = text[i];
         if (ch === '{') {
+          openingBraces++;
           const isLoop = pendingLoopBrace;
           braceLoopStack.push(isLoop);
           pendingLoopBrace = false;
@@ -428,15 +550,77 @@ export function analyzeCppSourceStructurally(
           braceLoopStack.pop();
         }
       }
-      if (hasLoopHeader && pendingLoopBrace && text.includes(';')) {
-        // Single-statement loop without braces
-        const activeLoops = braceLoopStack.filter(Boolean).length + 1;
-        if (activeLoops > maxLoopDepth) {
-          maxLoopDepth = activeLoops;
+
+      let singleStmtDepth = 0;
+      if (pendingLoopBrace) {
+        if (hasLoopHeader && loopHeaderMatch) {
+          // Only treat as single-statement loop if there is non-header statement text ending in `;` after the closing `)`
+          const parenStart = text.indexOf('(', loopHeaderMatch.index);
+          let afterHeader = '';
+          if (parenStart !== -1) {
+            let pDepth = 0;
+            let closeIdx = -1;
+            for (let p = parenStart; p < text.length; p++) {
+              if (text[p] === '(') {
+                pDepth++;
+              } else if (text[p] === ')') {
+                pDepth--;
+                if (pDepth === 0) {
+                  closeIdx = p;
+                  break;
+                }
+              }
+            }
+            if (closeIdx !== -1) {
+              afterHeader = text.slice(closeIdx + 1).trim();
+            }
+          }
+          if (afterHeader.includes(';')) {
+            singleStmtDepth = braceLoopStack.filter(Boolean).length + 1;
+            if (singleStmtDepth > maxLoopDepth) {
+              maxLoopDepth = singleStmtDepth;
+            }
+            if (singleStmtDepth >= 2 && firstNestedLoopLine === undefined) {
+              firstNestedLoopLine = lineNum;
+            }
+            pendingLoopBrace = false;
+          }
+        } else if (openingBraces === 0 && text.trim().length > 0) {
+          // Single-statement braceless loop whose body starts on a subsequent line
+          singleStmtDepth = braceLoopStack.filter(Boolean).length + 1;
+          if (singleStmtDepth > maxLoopDepth) {
+            maxLoopDepth = singleStmtDepth;
+          }
+          if (singleStmtDepth >= 2 && firstNestedLoopLine === undefined) {
+            firstNestedLoopLine = lineNum;
+          }
+          if (text.includes(';')) {
+            pendingLoopBrace = false;
+          }
         }
-        pendingLoopBrace = false;
+      }
+
+      const activeLoopsHere = Math.max(braceLoopStack.filter(Boolean).length, singleStmtDepth);
+      lineLoopDepths[idx] = activeLoopsHere;
+
+      LINEAR_STL_ALGO_REGEX.lastIndex = 0;
+      if (LINEAR_STL_ALGO_REGEX.test(text)) {
+        if (activeLoopsHere > 0) {
+          if (activeLoopsHere > maxLinearStlLoopDepth) {
+            maxLinearStlLoopDepth = activeLoopsHere;
+          }
+        } else {
+          hasTopLevelLinearStl = true;
+        }
       }
     }
+
+    const linearStlEffectiveDepth =
+      maxLinearStlLoopDepth > 0
+        ? maxLinearStlLoopDepth + 1
+        : hasTopLevelLinearStl
+          ? 1
+          : 0;
 
     const condMatches = bodyMasked.match(/\b(?:if|switch|case|catch)\b|\?\s*[^:]+:|&&|\|\|/g);
     const conditionalCount = condMatches ? condMatches.length : 0;
@@ -459,6 +643,7 @@ export function analyzeCppSourceStructurally(
 
     const complexity = estimateComplexityFromCppStats({
       maxLoopDepth,
+      linearStlEffectiveDepth,
       isRecursive,
       recursiveCallsCount,
       hasLogarithmicStep,
@@ -486,14 +671,18 @@ export function analyzeCppSourceStructurally(
       confidenceReason: complexity.reason,
     });
 
-    // 1. Pass-by-value of large STL containers / std::string
+    // 1. Pass-by-value of large STL containers / std::string (inspect parameters only)
     const heavyParamRegex =
-      /\b((?:const\s+)?(?:std::)?(?:vector|string|map|unordered_map|set|unordered_set|deque|list)(?:\s*<(?:[^<>]|<[^<>]*>)*>)?)\s+([A-Za-z_][A-Za-z0-9_]*)\b/g;
-    let pMatch: RegExpExecArray | null;
-    while ((pMatch = heavyParamRegex.exec(fn.signatureText)) !== null) {
-      const fullBeforeVar = pMatch[1];
-      const matchedSlice = pMatch[0];
-      if (!matchedSlice.includes('&') && !matchedSlice.includes('*')) {
+      /\b((?:const\s+)?(?:std::)?(?:vector|string|map|unordered_map|set|unordered_set|deque|list)(?:\s*<(?:[^<>]|<[^<>]*>)*>)?)\s+([A-Za-z_][A-Za-z0-9_]*)\b/;
+    const paramsText = extractFunctionParametersText(fn.signatureText, fn.qualifiedName);
+    for (const rawParam of splitTopLevelCppParams(paramsText)) {
+      if (hasTopLevelRefOrPointer(rawParam)) {
+        continue;
+      }
+      const paramWithoutDefault = stripDefaultValue(rawParam);
+      const pMatch = heavyParamRegex.exec(paramWithoutDefault);
+      if (pMatch) {
+        const fullBeforeVar = pMatch[1];
         findings.push({
           language: 'cpp',
           filePath,
@@ -603,15 +792,14 @@ export function analyzeCppSourceStructurally(
       });
     }
 
-    // 4. Line-level loop anti-patterns (range-for copy, vector push_back without reserve, std::find in loop, std::endl, string +=)
-    let insideLoop = false;
-    const loopStack: boolean[] = [];
-    let nextBraceIsLoop = false;
+    // 4. Line-level loop anti-patterns (range-for copy, vector push_back without reserve, linear STL in loop, std::endl, string +=)
     const hasReserveInFn = /\.reserve\s*\(/.test(bodyMasked);
 
     for (let idx = 0; idx < fnLinesMasked.length; idx++) {
       const { lineNum, text: mLine } = fnLinesMasked[idx];
       const rLine = fnLinesRaw[idx]?.text ?? '';
+      const loopDepthHere = lineLoopDepths[idx] ?? 0;
+      const insideLoop = loopDepthHere > 0;
 
       // Range-for copying: `for (auto x : c)` or `for (std::string s : c)` without `&`
       const rangeForMatch =
@@ -661,19 +849,6 @@ export function analyzeCppSourceStructurally(
         }
       }
 
-      if (/\b(?:for|while)\s*\(/.test(mLine) || /\bdo\s*\{/.test(mLine)) {
-        nextBraceIsLoop = true;
-      }
-      for (let c = 0; c < mLine.length; c++) {
-        if (mLine[c] === '{') {
-          loopStack.push(nextBraceIsLoop);
-          nextBraceIsLoop = false;
-        } else if (mLine[c] === '}') {
-          loopStack.pop();
-        }
-      }
-      insideLoop = loopStack.some(Boolean);
-
       if (insideLoop) {
         const pushMatch = /\b([A-Za-z_][A-Za-z0-9_]*)\.(?:push_back|emplace_back)\s*\(/.exec(mLine);
         if (pushMatch && !hasReserveInFn) {
@@ -700,7 +875,12 @@ export function analyzeCppSourceStructurally(
           });
         }
 
-        if (/\bstd::find\s*\(/.test(mLine)) {
+        LINEAR_STL_ALGO_REGEX.lastIndex = 0;
+        const stlMatch = LINEAR_STL_ALGO_REGEX.exec(mLine);
+        if (stlMatch) {
+          const algoName = stlMatch[1];
+          const isSearch = algoName === 'std::search';
+          const effectiveScanComplexity = `O(n^${loopDepthHere + 1})`;
           findings.push({
             language: 'cpp',
             filePath,
@@ -709,17 +889,24 @@ export function analyzeCppSourceStructurally(
             category: 'inefficient-lookup',
             severity: 'high',
             sourceTool: 'cpp-structural',
-            title: `Linear \`std::find\` membership check inside loop`,
-            explanation: `Calling \`std::find\` inside a loop performs O(n) linear scans repeatedly.`,
-            rationale: 'Pre-indexing target values into `std::unordered_set` reduces per-lookup cost to O(1) average.',
-            suggestedImprovement: 'Build a `std::unordered_set` before the loop and query `.count()` / `.contains()`.',
+            title:
+              algoName === 'std::find'
+                ? 'Linear `std::find` membership check inside loop'
+                : `Linear \`${algoName}\` scan inside loop`,
+            explanation: `Calling \`${algoName}\` inside a depth-${loopDepthHere} loop performs repeated linear scans (${effectiveScanComplexity}).`,
+            rationale: isSearch
+              ? 'Repeated subsequence scanning scales multiplicatively; pre-indexing or pattern preprocessing avoids quadratic scans.'
+              : 'Pre-indexing target values into `std::unordered_set` or `std::unordered_map` reduces per-lookup cost to O(1) average.',
+            suggestedImprovement: isSearch
+              ? 'Hoist invariant searches, use Boyer-Moore/KMP preprocessing, or index candidates outside the loop.'
+              : 'Build a `std::unordered_set` / `std::unordered_map` before the loop and query `.count()` / `.contains()`.',
             staticMetrics: {
               isEstimate: true,
-              timeComplexity: 'O(n^2)',
+              timeComplexity: effectiveScanComplexity,
               loopNestingDepth: Math.max(1, maxLoopDepth),
               cyclomaticComplexity,
               confidence: 'high',
-              confidenceReason: 'std::find call located inside an enclosing loop body.',
+              confidenceReason: `${algoName} call located inside an enclosing loop body (depth ${loopDepthHere}).`,
             },
           });
         }
