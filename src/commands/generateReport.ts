@@ -10,6 +10,7 @@ import {
   renderPostExecutionReportHtml,
   renderPreExecutionReportHtml,
 } from '../reporting/htmlExporter';
+import { exportHtmlToPdf } from '../reporting/pdfExporter';
 import {
   buildOptimizationComparisonReport,
   buildPostExecutionReport,
@@ -119,7 +120,8 @@ export async function runGenerateComparisonReportCommand(
 export async function runExportReportPdfCommand(
   store: WorkspaceStateStore,
   logger: Logger,
-  extensionPath: string
+  extensionPath: string,
+  pdfExporterFn: typeof exportHtmlToPdf = exportHtmlToPdf
 ): Promise<boolean> {
   if (!store.getSnapshot().analysisSummary) {
     const analyzed = await runAnalyzeProjectCommand(store, logger, extensionPath);
@@ -217,7 +219,9 @@ export async function runExportReportPdfCommand(
   const ok = await savePdfReportWithDialog(
     snapshot.scanSummary.rootPath,
     defaultName,
-    standaloneHtml
+    standaloneHtml,
+    'Export CostLens Report (PDF)',
+    pdfExporterFn
   );
   if (ok) {
     logger.info(`Exported CostLens Report ${chosen.reportKind} as PDF.`);

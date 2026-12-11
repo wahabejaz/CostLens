@@ -157,14 +157,19 @@
           "group": "navigation@7"
         },
         {
-          "command": "costlens.refreshDashboard",
+          "command": "costlens.exportReportPdf",
           "when": "view == costlens.dashboard",
           "group": "navigation@8"
         },
         {
-          "command": "costlens.openSettings",
+          "command": "costlens.refreshDashboard",
           "when": "view == costlens.dashboard",
           "group": "navigation@9"
+        },
+        {
+          "command": "costlens.openSettings",
+          "when": "view == costlens.dashboard",
+          "group": "navigation@10"
         },
         {
           "command": "costlens.clearResults",

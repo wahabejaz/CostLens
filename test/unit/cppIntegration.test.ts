@@ -1748,4 +1748,122 @@ describe('Phase 6 — C++ Integration (Static Analysis, Callgrind, Optimizations
     assert.strictEqual(rangeCand.ok, true);
     assert.ok(rangeCand.candidateCode?.includes('for (const auto& item : second)'));
   });
+
+  it('analyzes only actual parameters for pass-by-value rules and never flags return types like generate_squares', async () => {
+    const demoAnalyticsPath = path.resolve(__dirname, '../../../demo/cpp/analytics.hpp');
+    const analyticsCode = await fs.promises.readFile(demoAnalyticsPath, 'utf8');
+    const demoRes = analyzeCppSourceStructurally(demoAnalyticsPath, analyticsCode);
+
+    const passByValueFindings = demoRes.findings.filter((f) => f.title.includes('Pass-by-value'));
+    assert.strictEqual(
+      passByValueFindings.some((f) => f.title.includes('generate_squares')),
+      false,
+      'Return type std::vector<int> generate_squares(...) must never be flagged as a pass-by-value parameter'
+    );
+    assert.ok(
+      passByValueFindings.some(
+        (f) => f.functionName === 'count_common_values' && f.title.includes('`lhs`')
+      ),
+      'Valid pass-by-value parameter lhs must still be detected'
+    );
+    assert.strictEqual(
+      passByValueFindings.some((f) => f.title.includes('`rhs`')),
+      false,
+      'const reference parameter rhs must not be flagged'
+    );
+
+    const edgeSignatures = [
+      '#include <string>',
+      '#include <vector>',
+      '',
+      'inline std::vector<int> make_squares(int n) {',
+      '    return std::vector<int>(n, 1);',
+      '}',
+      '',
+      'auto trailing_ret(const std::string& label, std::vector<int>&& moved, std::string copied) -> std::vector<std::string> {',
+      '    return {label, copied};',
+      '}',
+      '',
+    ].join('\n');
+    const edgeRes = analyzeCppSourceStructurally('/demo/edge_sigs.cpp', edgeSignatures);
+    const edgePassByValue = edgeRes.findings.filter((f) => f.title.includes('Pass-by-value'));
+    assert.strictEqual(edgePassByValue.length, 1);
+    assert.ok(edgePassByValue[0].title.includes('`copied`'));
+  });
+
+  it('estimates linear STL search operations in loops accurately without double counting', async () => {
+    const demoAnalyticsPath = path.resolve(__dirname, '../../../demo/cpp/analytics.hpp');
+    const analyticsCode = await fs.promises.readFile(demoAnalyticsPath, 'utf8');
+    const demoRes = analyzeCppSourceStructurally(demoAnalyticsPath, analyticsCode);
+    const demoFnByName = new Map(demoRes.functions.map((f) => [f.qualifiedName, f]));
+
+    assert.strictEqual(demoFnByName.get('count_common_values')?.estimatedTimeComplexity, 'O(n^2)');
+    assert.strictEqual(demoFnByName.get('generate_squares')?.estimatedTimeComplexity, 'O(n)');
+    assert.strictEqual(demoFnByName.get('log_labels')?.estimatedTimeComplexity, 'O(n)');
+
+    const stlCode = [
+      '#include <algorithm>',
+      '#include <unordered_set>',
+      '#include <vector>',
+      '',
+      'int sequential_stl_in_single_loop(const std::vector<int>& a, const std::vector<int>& b) {',
+      '    int total = 0;',
+      '    for (int x : a) {',
+      '        if (std::find(b.begin(), b.end(), x) != b.end()) { total++; }',
+      '        total += static_cast<int>(std::count(b.begin(), b.end(), x));',
+      '    }',
+      '    return total;',
+      '}',
+      '',
+      'int inner_search_in_nested_loop(const std::vector<std::vector<int>>& grid, const std::vector<int>& pat) {',
+      '    int hits = 0;',
+      '    for (const auto& row : grid) {',
+      '        for (int offset = 0; offset < 2; ++offset) {',
+      '            if (std::search(row.begin(), row.end(), pat.begin(), pat.end()) != row.end()) { hits++; }',
+      '        }',
+      '    }',
+      '    return hits;',
+      '}',
+      '',
+      'int outer_find_with_inner_loop(const std::vector<std::vector<int>>& grid, const std::vector<int>& targets) {',
+      '    int sum = 0;',
+      '    for (const auto& row : grid) {',
+      '        if (std::find(targets.begin(), targets.end(), row.empty() ? 0 : row[0]) != targets.end()) { sum++; }',
+      '        for (int v : row) { sum += v; }',
+      '    }',
+      '    return sum;',
+      '}',
+      '',
+      'int hash_lookup_in_loop(const std::vector<int>& items, const std::unordered_set<int>& fast) {',
+      '    int found = 0;',
+      '    for (int x : items) {',
+      '        if (fast.find(x) != fast.end() || fast.count(x) > 0) { found++; }',
+      '    }',
+      '    return found;',
+      '}',
+      '',
+    ].join('\n');
+
+    const res = analyzeCppSourceStructurally('/demo/stl_complexity.cpp', stlCode);
+    const fnByName = new Map(res.functions.map((f) => [f.qualifiedName, f]));
+
+    // Sequential std::find + std::count in one loop remain O(n^2), never inflated to O(n^3)
+    assert.strictEqual(fnByName.get('sequential_stl_in_single_loop')?.estimatedTimeComplexity, 'O(n^2)');
+    assert.ok(res.findings.some((f) => f.functionName === 'sequential_stl_in_single_loop' && f.title.includes('std::find')));
+    assert.ok(res.findings.some((f) => f.functionName === 'sequential_stl_in_single_loop' && f.title.includes('std::count')));
+
+    // Depth-2 loop + inner std::search yields O(n^3)
+    assert.strictEqual(fnByName.get('inner_search_in_nested_loop')?.estimatedTimeComplexity, 'O(n^3)');
+    assert.ok(res.findings.some((f) => f.functionName === 'inner_search_in_nested_loop' && f.title.includes('std::search')));
+
+    // Depth-1 outer std::find + depth-2 inner loop yields O(n^2), not O(n^3)
+    assert.strictEqual(fnByName.get('outer_find_with_inner_loop')?.estimatedTimeComplexity, 'O(n^2)');
+
+    // Member fast.find(...) / fast.count(...) stay O(n) with zero linear-scan findings
+    assert.strictEqual(fnByName.get('hash_lookup_in_loop')?.estimatedTimeComplexity, 'O(n)');
+    assert.strictEqual(
+      res.findings.some((f) => f.functionName === 'hash_lookup_in_loop' && f.category === 'inefficient-lookup'),
+      false
+    );
+  });
 });
