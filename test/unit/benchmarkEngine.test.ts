@@ -736,4 +736,143 @@ describe('Phase 5 — Benchmarking Engine & Report C', () => {
       await fs.promises.rm(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it('handles sys.exit(0) entrypoints cleanly, keeps inconclusive test runs inconclusive, and isolates mixed-language batch entries', async function () {
+    this.timeout(25000);
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'costlens-bench-reg-'));
+    try {
+      const pyFile = path.join(tmpRoot, 'cli_work.py');
+      await fs.promises.writeFile(
+        pyFile,
+        [
+          'import sys',
+          'def work(n: int) -> int:',
+          '    total = 0',
+          '    for i in range(n):',
+          '        total += i',
+          '    return total',
+          'if __name__ == "__main__":',
+          '    print(work(100))',
+          '    sys.exit(0)',
+        ].join('\n'),
+        'utf8'
+      );
+
+      const runnerScript = path.resolve(__dirname, '../../../python/benchmark_runner.py');
+      const toolchain = await detectPythonToolchain({ rootPath: tmpRoot });
+      assert.ok(toolchain.python);
+
+      // 1. Entrypoint calling sys.exit(0) must produce valid JSON and pass equivalence
+      const exitZeroProc = await runProcess(
+        toolchain.python.command,
+        [...toolchain.python.prefixArgs, '-B', runnerScript],
+        {
+          cwd: tmpRoot,
+          stdinData: JSON.stringify({
+            rootPath: tmpRoot,
+            targetFile: pyFile,
+            candidateCode: (await fs.promises.readFile(pyFile, 'utf8')).replace('total += i', 'total += i + 0'),
+            functionName: 'work',
+            entryFile: pyFile,
+            runs: 2,
+            warmupRuns: 1,
+            testMode: 'none',
+          }),
+        }
+      );
+      assert.strictEqual(exitZeroProc.exitCode, 0, exitZeroProc.stderr);
+      const exitZeroJson = JSON.parse(exitZeroProc.stdout.trim()) as {
+        correctnessStatus: string;
+        benchmark: { speedupFactor: number } | null;
+      };
+      assert.strictEqual(exitZeroJson.correctnessStatus, 'passed');
+      assert.ok(exitZeroJson.benchmark);
+
+      // 2. Failing baseline unittest makes test_status='inconclusive' and must NOT become 'passed'
+      const failingBaselineTest = path.join(tmpRoot, 'test_broken_baseline.py');
+      await fs.promises.writeFile(
+        failingBaselineTest,
+        [
+          'import unittest',
+          'class BrokenBaseline(unittest.TestCase):',
+          '    def test_preexisting_failure(self):',
+          '        self.assertEqual(1, 2)',
+        ].join('\n'),
+        'utf8'
+      );
+      const incProc = await runProcess(
+        toolchain.python.command,
+        [...toolchain.python.prefixArgs, '-B', runnerScript],
+        {
+          cwd: tmpRoot,
+          stdinData: JSON.stringify({
+            rootPath: tmpRoot,
+            targetFile: pyFile,
+            candidateCode: await fs.promises.readFile(pyFile, 'utf8'),
+            functionName: 'work',
+            entryFile: pyFile,
+            runs: 2,
+            warmupRuns: 1,
+            testMode: 'unittest',
+          }),
+        }
+      );
+      const incJson = JSON.parse(incProc.stdout.trim()) as { correctnessStatus: string };
+      assert.strictEqual(incJson.correctnessStatus, 'inconclusive');
+
+      // 3. Mixed batch with Python entryFile + missing cppToolchain keeps C++ target inconclusive cleanly
+      const cppFile = path.join(tmpRoot, 'sample.cpp');
+      await fs.promises.writeFile(cppFile, '#include <iostream>\nvoid p() { std::cout << 1 << std::endl; }\n', 'utf8');
+      const cppFinding: CostFinding = {
+        id: 'cpp-batch-1',
+        language: 'cpp',
+        filePath: cppFile,
+        relativePath: 'sample.cpp',
+        functionName: 'p',
+        range: { start: { line: 2, column: 1 }, end: { line: 2, column: 45 } },
+        category: 'io-or-blocking',
+        severity: 'medium',
+        sourceTool: 'cpp-structural',
+        title: 'Flushing std::endl',
+        explanation: 'Uses std::endl.',
+        rationale: 'Extra flush.',
+        suggestedImprovement: "Use '\\n'.",
+        optimization: {
+          ruleId: 'cpp-opt-endl-to-newline',
+          title: "Replace std::endl with '\\n'",
+          strategyTitle: "Replace std::endl with '\\n'",
+          category: 'structure',
+          transformationKind: 'code-transformation',
+          evidenceSource: 'static-estimate',
+          confidence: 'high',
+          priorityScore: 50,
+          explanation: 'std::endl forces a stream flush on every line.',
+          rationale: 'Avoid unnecessary flush.',
+          assumptions: [],
+          behaviorPreservationNotes: [],
+          edgeCaseWarnings: [],
+          editPreview: {
+            filePath: cppFile,
+            targetRange: { start: { line: 2, column: 1 }, end: { line: 2, column: 45 } },
+            originalSnippet: 'void p() { std::cout << 1 << std::endl; }',
+            suggestedSnippet: "void p() { std::cout << 1 << '\\n'; }",
+            isSafeAutoApply: true,
+          },
+          correctnessStatus: 'unverified',
+        },
+      };
+      const mixedBatch = await benchmarkOptimizationBatch({
+        rootPath: tmpRoot,
+        findings: [cppFinding],
+        toolchain,
+        entryFile: pyFile,
+        runs: 1,
+        warmupRuns: 0,
+      });
+      assert.strictEqual(mixedBatch.summary.inconclusiveCount, 1);
+      assert.strictEqual(mixedBatch.summary.failedCount, 0);
+    } finally {
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

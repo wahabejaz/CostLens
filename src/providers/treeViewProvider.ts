@@ -363,6 +363,13 @@ export class DashboardTreeProvider implements vscode.TreeDataProvider<DashboardI
               title: 'Generate Optimization Comparison Report (Report C)',
             },
           }),
+          new DashboardItem('Export Report as PDF', 'action', vscode.TreeItemCollapsibleState.None, {
+            iconId: 'file-pdf',
+            command: {
+              command: 'costlens.exportReportPdf',
+              title: 'Export Report as PDF',
+            },
+          }),
           new DashboardItem('Configure Ignore Patterns', 'action', vscode.TreeItemCollapsibleState.None, {
             iconId: 'settings-gear',
             command: {

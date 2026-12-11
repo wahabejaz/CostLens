@@ -5,6 +5,10 @@ out-test/
 .vscode-test/
 *.vsix
 .costlens/
+__pycache__/
+*.pyc
+costlens-*-report.html
+costlens-*-report.pdf
 coverage/
 .DS_Store
 Thumbs.db

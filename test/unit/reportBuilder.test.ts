@@ -1,4 +1,7 @@
 import * as assert from 'assert';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import {
   CostFinding,
   ProjectScanSummary,
@@ -9,6 +12,7 @@ import {
   renderPostExecutionReportHtml,
   renderPreExecutionReportHtml,
 } from '../../src/reporting/htmlExporter';
+import { discoverPdfRenderer, exportHtmlToPdf } from '../../src/reporting/pdfExporter';
 import {
   buildPostExecutionReport,
   buildPreExecutionReport,
@@ -223,5 +227,76 @@ describe('Pre-Execution Cost Report (Phase 2)', () => {
     assert.ok(html.includes('cProfile+tracemalloc'));
     assert.ok(html.includes('Windows 11 &lt;x64&gt;'));
     assert.ok(html.includes('95.00 ms'));
+  });
+
+  it('includes print CSS and Export PDF controls and exports valid PDF when a headless renderer exists', async function () {
+    this.timeout(25000);
+    const scanSummary: ProjectScanSummary = {
+      projectName: 'PdfExportTest',
+      rootPath: '/demo',
+      languageMode: 'python',
+      scannedAt: '2026-12-08T00:00:00.000Z',
+      durationMs: 10,
+      totalFilesScanned: 1,
+      totalLinesOfCode: 20,
+      pythonFileCount: 1,
+      cppFileCount: 0,
+      files: [],
+      detectedConfigs: [],
+      dependencies: [],
+      skippedFiles: [],
+      excludedCount: 0,
+      cancelled: false,
+    };
+    const analysisSummary: StaticAnalysisSummary = {
+      analyzedAt: '2026-12-08T00:00:01.000Z',
+      durationMs: 12,
+      filesAnalyzed: 1,
+      functionsAnalyzed: 1,
+      classesFound: 0,
+      complexityDistribution: { 'O(1) / Constant': 1 },
+      highPriorityCount: 0,
+      cpuConcernsCount: 0,
+      memoryConcernsCount: 0,
+      optimizationOpportunitiesCount: 0,
+      functions: [],
+      parseErrors: [],
+      limitations: [],
+    };
+    const report = buildPreExecutionReport({ scanSummary, analysisSummary, findings: [] });
+    const webHtml = renderPreExecutionReportHtml(report, { includeExportButton: true });
+    assert.ok(webHtml.includes('@media print'));
+    assert.ok(webHtml.includes('id="exportPdfBtn"'));
+
+    const standaloneHtml = renderPreExecutionReportHtml(report, { includeExportButton: false });
+    assert.ok(standaloneHtml.includes('@media print'));
+    assert.strictEqual(standaloneHtml.includes('id="exportPdfBtn"'), false);
+
+    // Explicit missing-renderer fallback check
+    const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'costlens-pdf-test-'));
+    try {
+      const noRendererRes = await exportHtmlToPdf({
+        htmlContent: standaloneHtml,
+        outputPdfPath: path.join(tmpDir, 'missing.pdf'),
+        renderer: null,
+      });
+      assert.strictEqual(noRendererRes.ok, false);
+      assert.ok(noRendererRes.installHint?.includes('Edge'));
+
+      const detected = await discoverPdfRenderer();
+      if (detected) {
+        const outPdf = path.join(tmpDir, 'costlens-report.pdf');
+        const pdfRes = await exportHtmlToPdf({
+          htmlContent: standaloneHtml,
+          outputPdfPath: outPdf,
+          renderer: detected,
+        });
+        assert.strictEqual(pdfRes.ok, true, pdfRes.reason);
+        const bytes = await fs.promises.readFile(outPdf);
+        assert.ok(bytes.subarray(0, 5).toString('ascii').startsWith('%PDF-'));
+      }
+    } finally {
+      await fs.promises.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

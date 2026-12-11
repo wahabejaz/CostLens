@@ -50,5 +50,7 @@
 - [x] C++ isolated verification & benchmarking (`src/benchmarking/cppBenchmarkRunner.ts`): Google Benchmark JSON parser (`parseGoogleBenchmarkJson`) + isolated temp-directory compilation & interleaved timing harness integrated into `CostLens: Verify & Benchmark Optimization`, diff review, and Report C.
 - [x] C++ sample fixtures (`test/fixtures/cpp_sample/`) and comprehensive unit tests in `test/unit/cppIntegration.test.ts`.
 
-## Upcoming Phases
-- [ ] **Phase 7:** Finalization, HTML/PDF Export, and Demo Project
+## Phase 7 — Finalization, HTML/PDF Export & Demo Project (Completed)
+- [x] Print-ready `@media print` CSS and headless Chromium/Edge/WeasyPrint PDF exporter (`src/reporting/pdfExporter.ts`) integrated into Reports A, B, and C (`src/reporting/htmlExporter.ts`, `src/providers/reportWebview.ts`) plus `CostLens: Export Report as PDF` (`costlens.exportReportPdf`) in Command Palette and Dashboard Actions.
+- [x] Standalone mixed Python + C++ demo workspace (`demo/`) with unit tests (`demo/python/test_data_pipeline.py`), CMake/CTest target (`demo/cpp/CMakeLists.txt`), and end-to-end walkthrough (`demo/README.md`).
+- [x] Repository hygiene and documentation updates across `README.md`, `docs/known-limitations.md`, `.gitignore`, regression tests (`72 passing` unit tests), and `test/integration/suite/extension.test.ts`.

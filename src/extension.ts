@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { runAnalyzeProjectCommand } from './commands/analyzeProject';
 import { runBenchmarkOptimizationCommand } from './commands/benchmarkOptimization';
 import {
+  runExportReportPdfCommand,
   runGenerateComparisonReportCommand,
   runGeneratePostExecutionReportCommand,
   runGeneratePreExecutionReportCommand,
@@ -138,6 +139,11 @@ export function activate(context: vscode.ExtensionContext): void {
     () => runGenerateComparisonReportCommand(store, logger, context.extensionPath)
   );
 
+  const exportPdfCmd = vscode.commands.registerCommand(
+    'costlens.exportReportPdf',
+    () => runExportReportPdfCommand(store, logger, context.extensionPath)
+  );
+
   const refreshCmd = vscode.commands.registerCommand('costlens.refreshDashboard', () => {
     dashboardProvider.refresh();
     findingsProvider.refresh();
@@ -198,6 +204,7 @@ export function activate(context: vscode.ExtensionContext): void {
     editCandidateCmd,
     benchmarkCmd,
     comparisonReportCmd,
+    exportPdfCmd,
     refreshCmd,
     clearCmd,
     openSettingsCmd,

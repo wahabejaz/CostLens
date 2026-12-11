@@ -1490,8 +1490,16 @@ function buildCppConstRefParamPreview(ctx: RuleContext): OptimizationEditPreview
   if (!lineSlice) {
     return undefined;
   }
-  const paramRx =
-    /\b(?:const\s+)?((?:std::)?(?:vector|string|map|unordered_map|set|unordered_set|deque|list)(?:\s*<[^<>]+>)?)\s+([A-Za-z_][A-Za-z0-9_]*)\b/;
+  const targetParamMatch = /\bparameter\s+[`']([A-Za-z_][A-Za-z0-9_]*)[`']/.exec(
+    finding.title
+  );
+  const targetParamName = targetParamMatch?.[1];
+  const escapedParam = targetParamName
+    ? targetParamName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    : '[A-Za-z_][A-Za-z0-9_]*';
+  const paramRx = new RegExp(
+    `\\b(?:const\\s+)?((?:std::)?(?:vector|string|map|unordered_map|set|unordered_set|deque|list)(?:\\s*<[^<>]+>)?)\\s+(${escapedParam})\\b`
+  );
   const m = paramRx.exec(lineSlice.snippet);
   if (!m) {
     return makeEditPreview(
@@ -1528,7 +1536,7 @@ function buildCppRangeForConstRefPreview(ctx: RuleContext): OptimizationEditPrev
   }
   const rx = /\bfor\s*\(\s*(?:const\s+)?([A-Za-z_][A-Za-z0-9_:<>]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*:/;
   const m = rx.exec(lineSlice.snippet);
-  if (!m || lineSlice.snippet.includes('&')) {
+  if (!m || /\bfor\s*\([^:]*&[^:]*:/.test(lineSlice.snippet)) {
     return makeEditPreview(
       ctx,
       lineSlice.range,
