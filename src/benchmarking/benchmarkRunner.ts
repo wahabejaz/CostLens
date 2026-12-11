@@ -8,6 +8,7 @@ import {
   CostFinding,
   OptimizationEditPreview,
   RuntimeEnvironment,
+  SupportedLanguage,
 } from '../core/findings';
 import { prepareOptimizationCandidate } from '../core/optimizationEngine';
 import { resolvePythonScriptsDir } from '../integrations/python/pythonStaticAnalyzer';
@@ -581,14 +582,33 @@ export async function benchmarkOptimizationBatch(options: {
     }
     const target = targets[i];
     options.onProgress?.(i, targets.length, target);
+    const entryExt = options.entryFile ? path.extname(options.entryFile).toLowerCase() : '';
+    const entryLanguage: SupportedLanguage | undefined =
+      entryExt === '.py' || entryExt === '.pyw'
+        ? 'python'
+        : entryExt
+          ? 'cpp'
+          : undefined;
+    const matchedEntryFile =
+      options.entryFile && entryLanguage === target.language ? options.entryFile : undefined;
+    const matchedEntryArgs = matchedEntryFile ? options.entryArgs : undefined;
+
     const res =
-      target.language === 'cpp' && options.cppToolchain
+      target.language === 'cpp'
         ? await runCppOptimizationBenchmark({
             rootPath: options.rootPath,
             finding: target,
-            toolchain: options.cppToolchain,
-            entryFile: options.entryFile,
-            entryArgs: options.entryArgs,
+            toolchain:
+              options.cppToolchain ?? {
+                compiler: null,
+                clangAst: { available: false },
+                clangTidy: { available: false },
+                callgrind: { available: false },
+                googleBenchmark: { available: false },
+                limitations: ['No C++ compiler toolchain provided for C++ benchmarking.'],
+              },
+            entryFile: matchedEntryFile,
+            entryArgs: matchedEntryArgs,
             compileFlags: options.compileFlags,
             runs: options.runs,
             warmupRuns: options.warmupRuns,
@@ -599,8 +619,8 @@ export async function benchmarkOptimizationBatch(options: {
             rootPath: options.rootPath,
             finding: target,
             toolchain: fallbackPyToolchain,
-            entryFile: options.entryFile,
-            entryArgs: options.entryArgs,
+            entryFile: matchedEntryFile,
+            entryArgs: matchedEntryArgs,
             callExpression: options.callExpression,
             runs: options.runs,
             warmupRuns: options.warmupRuns,

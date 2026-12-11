@@ -91,7 +91,13 @@ def _collect_tracemalloc_by_location(
 
     for stat in snapshot.statistics("lineno"):
         frame = stat.traceback[0]
-        if not _is_inside_root(root_real, frame.filename):
+        if (
+            not frame.filename
+            or frame.filename == "~"
+            or frame.filename.startswith("<")
+            or not os.path.isfile(frame.filename)
+            or not _is_inside_root(root_real, frame.filename)
+        ):
             continue
         norm_file = _norm_path(frame.filename)
         key = (norm_file, frame.lineno)
@@ -260,7 +266,12 @@ def main() -> int:
         denom_ms = total_wall_ms if total_wall_ms > 0 else 1e-6
 
         for (filename, lineno, funcname), (prim_calls, total_calls, self_sec, cum_sec, _callers) in raw_stats.items():
-            if not filename or filename.startswith("<"):
+            if (
+                not filename
+                or filename == "~"
+                or filename.startswith("<")
+                or not os.path.isfile(filename)
+            ):
                 continue
             if _norm_path(filename) == self_real:
                 continue
