@@ -98,6 +98,43 @@ function renderFindingRows(findings: CostFinding[]): string {
     .join('\n');
 }
 
+function renderExportBar(includeExportButton?: boolean): string {
+  if (!includeExportButton) {
+    return '';
+  }
+  return `<div class="export-actions">
+    <button id="exportHtmlBtn" class="btn">Export HTML Report</button>
+    <button id="exportPdfBtn" class="btn btn-secondary">Export PDF</button>
+  </div>`;
+}
+
+function renderExportScript(includeExportButton?: boolean): string {
+  if (!includeExportButton) {
+    return '';
+  }
+  return `<script>
+    const vscode = acquireVsCodeApi();
+    document.getElementById('exportHtmlBtn')?.addEventListener('click', () => {
+      vscode.postMessage({ command: 'exportHtml' });
+    });
+    document.getElementById('exportPdfBtn')?.addEventListener('click', () => {
+      vscode.postMessage({ command: 'exportPdf' });
+    });
+  </script>`;
+}
+
+const PRINT_AND_EXPORT_CSS = `
+    .export-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+    .btn-secondary { background: transparent; color: var(--text); border: 1px solid var(--border); }
+    @media print {
+      @page { size: A4; margin: 12mm; }
+      :root { --bg: #ffffff; --card: #ffffff; --border: #d0d7de; --text: #111827; --muted: #4b5563; --accent: #1d4ed8; }
+      body { background: #ffffff; color: #111827; padding: 0; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+      .export-actions { display: none !important; }
+      .card, .metric, tr { break-inside: avoid; }
+      pre { background: #f6f8fa; }
+    }`;
+
 export function renderPreExecutionReportHtml(
   report: PreExecutionReport,
   options?: { includeExportButton?: boolean }
@@ -144,9 +181,7 @@ export function renderPreExecutionReportHtml(
         </section>`
       : '';
 
-  const exportBar = options?.includeExportButton
-    ? `<button id="exportHtmlBtn" class="btn">Export HTML Report</button>`
-    : '';
+  const exportBar = renderExportBar(options?.includeExportButton);
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -191,7 +226,7 @@ export function renderPreExecutionReportHtml(
     .snippet-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 6px; }
     pre { margin: 4px 0 0 0; padding: 8px; background: rgba(0,0,0,0.25); border: 1px solid var(--border); border-radius: 6px; overflow-x: auto; }
     .btn { background: var(--accent); color: #09131d; border: none; padding: 8px 14px; border-radius: 6px; font-weight: 600; cursor: pointer; }
-    code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+    code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }${PRINT_AND_EXPORT_CSS}
   </style>
 </head>
 <body>
@@ -257,16 +292,7 @@ export function renderPreExecutionReportHtml(
     <ul>${limitationsHtml}</ul>
   </section>
 
-  ${
-    options?.includeExportButton
-      ? `<script>
-          const vscode = acquireVsCodeApi();
-          document.getElementById('exportHtmlBtn')?.addEventListener('click', () => {
-            vscode.postMessage({ command: 'exportHtml' });
-          });
-        </script>`
-      : ''
-  }
+  ${renderExportScript(options?.includeExportButton)}
 </body>
 </html>`;
 }
@@ -358,9 +384,7 @@ export function renderPostExecutionReportHtml(
       ? report.limitations.map((item) => `<li>${escapeHtml(item)}</li>`).join('')
       : '<li class="muted">No additional limitations recorded.</li>';
 
-  const exportBar = options?.includeExportButton
-    ? `<button id="exportHtmlBtn" class="btn">Export HTML Report</button>`
-    : '';
+  const exportBar = renderExportBar(options?.includeExportButton);
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -405,7 +429,7 @@ export function renderPostExecutionReportHtml(
     .snippet-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 6px; }
     pre { margin: 4px 0 0 0; padding: 8px; background: rgba(0,0,0,0.25); border: 1px solid var(--border); border-radius: 6px; overflow-x: auto; }
     .btn { background: var(--accent); color: #09131d; border: none; padding: 8px 14px; border-radius: 6px; font-weight: 600; cursor: pointer; }
-    code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+    code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }${PRINT_AND_EXPORT_CSS}
   </style>
 </head>
 <body>
@@ -490,16 +514,7 @@ export function renderPostExecutionReportHtml(
     <ul>${limitationsHtml}</ul>
   </section>
 
-  ${
-    options?.includeExportButton
-      ? `<script>
-          const vscode = acquireVsCodeApi();
-          document.getElementById('exportHtmlBtn')?.addEventListener('click', () => {
-            vscode.postMessage({ command: 'exportHtml' });
-          });
-        </script>`
-      : ''
-  }
+  ${renderExportScript(options?.includeExportButton)}
 </body>
 </html>`;
 }
@@ -581,9 +596,7 @@ export function renderOptimizationComparisonReportHtml(
       ? report.limitations.map((item) => `<li>${escapeHtml(item)}</li>`).join('')
       : '<li class="muted">No additional limitations recorded.</li>';
 
-  const exportBar = options?.includeExportButton
-    ? `<button id="exportHtmlBtn" class="btn">Export HTML Report</button>`
-    : '';
+  const exportBar = renderExportBar(options?.includeExportButton);
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -628,7 +641,7 @@ export function renderOptimizationComparisonReportHtml(
     .snippet-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 6px; }
     pre { margin: 4px 0 0 0; padding: 8px; background: rgba(0,0,0,0.25); border: 1px solid var(--border); border-radius: 6px; overflow-x: auto; }
     .btn { background: var(--accent); color: #09131d; border: none; padding: 8px 14px; border-radius: 6px; font-weight: 600; cursor: pointer; }
-    code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
+    code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }${PRINT_AND_EXPORT_CSS}
   </style>
 </head>
 <body>
@@ -692,16 +705,7 @@ export function renderOptimizationComparisonReportHtml(
     <ul>${limitationsHtml}</ul>
   </section>
 
-  ${
-    options?.includeExportButton
-      ? `<script>
-          const vscode = acquireVsCodeApi();
-          document.getElementById('exportHtmlBtn')?.addEventListener('click', () => {
-            vscode.postMessage({ command: 'exportHtml' });
-          });
-        </script>`
-      : ''
-  }
+  ${renderExportScript(options?.includeExportButton)}
 </body>
 </html>`;
 }

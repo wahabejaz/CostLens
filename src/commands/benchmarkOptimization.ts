@@ -98,11 +98,20 @@ function extractFindingId(arg?: unknown): string | undefined {
   return undefined;
 }
 
+const CPP_EXEC_EXTS = new Set(['.cpp', '.cc', '.cxx', '.c++']);
+
 export async function resolveBenchmarkWorkload(
   rootPath: string,
-  pythonFiles: readonly ScannedFileInfo[],
+  candidateFiles: readonly ScannedFileInfo[],
   targetFinding?: CostFinding
 ): Promise<BenchmarkWorkloadSelection | undefined> {
+  const targetLang = targetFinding?.language ?? candidateFiles[0]?.language ?? 'python';
+  const executableFiles =
+    targetLang === 'cpp'
+      ? candidateFiles.filter((f) => CPP_EXEC_EXTS.has(path.extname(f.filePath).toLowerCase()))
+      : candidateFiles;
+  const scopedFiles = executableFiles.length > 0 ? executableFiles : candidateFiles;
+
   const config = vscode.workspace.getConfiguration(
     'costlens',
     vscode.Uri.file(targetFinding?.filePath ?? rootPath)
@@ -113,10 +122,14 @@ export async function resolveBenchmarkWorkload(
   if (configuredEntry.length > 0) {
     try {
       const resolved = await resolveSafePath(rootPath, configuredEntry);
-      return {
-        entryFile: resolved,
-        entryArgs: [...configuredArgs],
-      };
+      const entryExt = path.extname(resolved).toLowerCase();
+      const entryLang = entryExt === '.py' || entryExt === '.pyw' ? 'python' : 'cpp';
+      if (entryLang === targetLang) {
+        return {
+          entryFile: resolved,
+          entryArgs: [...configuredArgs],
+        };
+      }
     } catch {
       vscode.window.showErrorMessage(
         `CostLens: Configured profilingEntryFile '${configuredEntry}' is outside workspace root.`
@@ -125,15 +138,18 @@ export async function resolveBenchmarkWorkload(
     }
   }
 
-  if (pythonFiles.length === 1) {
+  if (scopedFiles.length === 1) {
     return {
-      entryFile: pythonFiles[0].filePath,
+      entryFile: scopedFiles[0].filePath,
       entryArgs: [...configuredArgs],
     };
   }
 
-  const commonNames = ['profile_target.py', 'main.py', 'app.py', 'run.py', 'cli.py'];
-  const sorted = [...pythonFiles].sort((a, b) => {
+  const commonNames =
+    targetLang === 'cpp'
+      ? ['main.cpp', 'app.cpp', 'benchmark.cpp', 'algorithms.cpp']
+      : ['profile_target.py', 'main.py', 'app.py', 'run.py', 'cli.py'];
+  const sorted = [...scopedFiles].sort((a, b) => {
     const aCommon = commonNames.includes(path.basename(a.filePath)) ? 0 : 1;
     const bCommon = commonNames.includes(path.basename(b.filePath)) ? 0 : 1;
     if (aCommon !== bCommon) {
@@ -154,15 +170,16 @@ export async function resolveBenchmarkWorkload(
     filePath?: string;
   };
 
+  const runnerLabel = targetLang === 'cpp' ? 'isolated C++ binary' : 'isolated Python runner';
   const picks: WorkloadPick[] = [
     ...sorted.map((f) => ({
       label: `$(file-code) Entrypoint: ${f.relativePath}`,
       description: `${f.lineCount} lines`,
-      detail: 'Execute this script before & after optimization in an isolated Python runner',
+      detail: `Execute this ${targetLang === 'cpp' ? 'C++ target' : 'script'} before & after optimization in an ${runnerLabel}`,
       kindMode: 'entry' as const,
       filePath: f.filePath,
     })),
-    ...(targetFinding
+    ...(targetFinding && targetLang === 'python'
       ? [
           {
             label: '$(code) Custom Python Call Expression...',
@@ -175,9 +192,15 @@ export async function resolveBenchmarkWorkload(
         ]
       : []),
     {
-      label: '$(beaker) Project Tests / Zero-Arg Function Only',
-      description: 'No script entrypoint',
-      detail: 'Run pytest/unittest suite (and zero-arg function if applicable) without a workload script',
+      label:
+        targetLang === 'cpp'
+          ? '$(beaker) C++ Tests / Target Source Verification Only'
+          : '$(beaker) Project Tests / Zero-Arg Function Only',
+      description: 'No explicit entrypoint',
+      detail:
+        targetLang === 'cpp'
+          ? 'Run standalone C++ tests, CMake/CTest, or target compilation verification'
+          : 'Run pytest/unittest suite (and zero-arg function if applicable) without a workload script',
       kindMode: 'tests-only' as const,
     },
   ];

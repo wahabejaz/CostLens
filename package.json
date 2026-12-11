@@ -95,6 +95,11 @@
         "icon": "$(diff)"
       },
       {
+        "command": "costlens.exportReportPdf",
+        "title": "CostLens: Export Report as PDF",
+        "icon": "$(file-pdf)"
+      },
+      {
         "command": "costlens.refreshDashboard",
         "title": "CostLens: Refresh Dashboard",
         "icon": "$(refresh)"

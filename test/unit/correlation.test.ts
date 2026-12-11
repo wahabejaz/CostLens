@@ -306,4 +306,45 @@ describe('Static-to-Runtime Correlation Engine (Phase 3)', () => {
     assert.strictEqual(byId.get('m-beta')?.correlation?.status, 'confirmed');
     assert.strictEqual(byId.get('m-beta')?.runtimeMetrics?.cpuPercent, 75);
   });
+
+  it('preserves C++ language identity and cpp-rt prefix on runtime-only hotspots', () => {
+    const cppFile = path.join(root, 'engine.cpp');
+    const cppProfile: RuntimeProfilingSummary = {
+      profiledAt: '2026-12-08T00:00:00.000Z',
+      durationMs: 40,
+      entryFile: cppFile,
+      entryRelativePath: 'engine.cpp',
+      profilerMode: 'auto',
+      totalRunTimeMs: 120,
+      confirmedBottlenecksCount: 1,
+      runtimeOnlyCount: 0,
+      functions: [
+        {
+          language: 'cpp',
+          filePath: cppFile,
+          relativePath: 'engine.cpp',
+          name: 'hot_kernel',
+          qualifiedName: 'hot_kernel',
+          range: { start: { line: 10, column: 1 }, end: { line: 25, column: 1 } },
+          selfTimeMs: 90,
+          totalTimeMs: 90,
+          cpuPercent: 75,
+          confirmedBottleneck: true,
+          sourceProfiler: 'valgrind-callgrind',
+        },
+      ],
+      environment: {
+        ...baseEnv,
+        runtimeOrCompilerVersion: 'g++ 13.2.0',
+        profilerTool: 'valgrind-callgrind',
+      },
+      limitations: [],
+    };
+
+    const correlated = correlateFindings([], cppProfile, { bottleneckCpuThresholdPercent: 15 });
+    assert.strictEqual(correlated.findings.length, 1);
+    assert.strictEqual(correlated.findings[0].language, 'cpp');
+    assert.ok(correlated.findings[0].id.startsWith('cpp-rt-'));
+    assert.strictEqual(correlated.findings[0].correlation?.status, 'runtime-only');
+  });
 });

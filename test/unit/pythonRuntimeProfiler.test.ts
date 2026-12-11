@@ -506,4 +506,58 @@ describe('Python Runtime Profiling (Phase 3)', () => {
     assert.strictEqual(beta.confirmedBottleneck, true);
     assert.strictEqual(beta.peakMemoryBytes, 8 * 1024 * 1024);
   });
+
+  it('filters cProfile "~" built-in paths even when cwd equals rootPath and resolves relative Scalene paths', async function () {
+    this.timeout(15000);
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'costlens-tilde-'));
+    try {
+      const scriptPath = path.join(tmpRoot, 'builtins_work.py');
+      await fs.promises.writeFile(
+        scriptPath,
+        [
+          'def work():',
+          '    acc = 0',
+          '    for _ in range(20000):',
+          '        acc += len([1, 2, 3])',
+          '    return acc',
+          'if __name__ == "__main__":',
+          '    print(work())',
+        ].join('\n'),
+        'utf8'
+      );
+
+      const toolchain = await detectPythonToolchain({ rootPath: tmpRoot });
+      assert.ok(toolchain.python);
+
+      const summary = await runPythonRuntimeProfiler({
+        rootPath: tmpRoot,
+        entryFile: scriptPath,
+        toolchain,
+        mode: 'builtin',
+      });
+
+      assert.strictEqual(
+        summary.functions.some((f) => f.filePath.endsWith('~') || f.name.includes('<built-in')),
+        false,
+        'Synthetic cProfile "~" built-in entries must never leak into project functions'
+      );
+      assert.ok(summary.functions.some((f) => f.qualifiedName === 'work'));
+
+      const relScalene = parseScaleneJson(
+        {
+          elapsed_time_sec: 0.5,
+          files: {
+            'builtins_work.py': {
+              functions: [{ line: 'def work():', lineno: 1, n_cpu_percent_python: 42.0 }],
+            },
+          },
+        },
+        { rootPath: tmpRoot }
+      );
+      assert.strictEqual(relScalene.functions.length, 1);
+      assert.strictEqual(relScalene.functions[0].relativePath, 'builtins_work.py');
+    } finally {
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

@@ -616,9 +616,9 @@ export function analyzeCppSourceStructurally(
       // Range-for copying: `for (auto x : c)` or `for (std::string s : c)` without `&`
       const rangeForMatch =
         /\bfor\s*\(\s*(?:const\s+)?([A-Za-z_][A-Za-z0-9_:<>]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^)]+)\)/.exec(
-          rLine
+          mLine
         );
-      if (rangeForMatch && !rLine.includes('&')) {
+      if (rangeForMatch && !/\bfor\s*\([^:]*&[^:]*:/.test(mLine)) {
         const typeToken = rangeForMatch[1];
         const primitiveTypes = new Set([
           'int',

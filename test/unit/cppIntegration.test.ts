@@ -1705,4 +1705,47 @@ describe('Phase 6 — C++ Integration (Static Analysis, Callgrind, Optimizations
       await fs.promises.rm(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it('targets the specific named parameter on multi-param C++ signatures and handles trailing comments with &', () => {
+    const demoRoot = path.resolve('/demo');
+    const multiFile = path.join(demoRoot, 'multi_param.cpp');
+    const code = [
+      '#include <string>',
+      '#include <vector>',
+      '',
+      'int multi_val(std::vector<int> first, std::string second) {',
+      '    for (auto item : second) { /* check & mask */ }',
+      '    return static_cast<int>(first.size() + second.size());',
+      '}',
+      '',
+    ].join('\n');
+
+    const res = analyzeCppSourceStructurally(multiFile, code);
+    const normalized = normalizeCppStaticAnalysis({
+      rootPath: demoRoot,
+      raw: { fileResults: [res], limitations: [] },
+      durationMs: 5,
+    });
+    const enriched = generateOptimizationSuggestions(normalized.findings, {
+      rootPath: demoRoot,
+      sourceByFile: new Map([[multiFile, code]]),
+    });
+
+    const secondOpt = enriched.find(
+      (f) =>
+        f.optimization?.ruleId === 'cpp-opt-const-ref-param' &&
+        f.title.includes('`second`')
+    );
+    assert.ok(secondOpt);
+    const secondCand = prepareOptimizationCandidate(secondOpt, code, demoRoot);
+    assert.strictEqual(secondCand.ok, true);
+    assert.ok(secondCand.candidateCode?.includes('const std::string& second'));
+    assert.ok(secondCand.candidateCode?.includes('std::vector<int> first,'));
+
+    const rangeOpt = enriched.find((f) => f.optimization?.ruleId === 'cpp-opt-range-for-const-ref');
+    assert.ok(rangeOpt);
+    const rangeCand = prepareOptimizationCandidate(rangeOpt, code, demoRoot);
+    assert.strictEqual(rangeCand.ok, true);
+    assert.ok(rangeCand.candidateCode?.includes('for (const auto& item : second)'));
+  });
 });

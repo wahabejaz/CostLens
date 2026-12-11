@@ -453,11 +453,16 @@ def _execute_workload_once(
         t0 = time.perf_counter_ns()
         try:
             with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
-                if expr_code is not None:
-                    return_value = eval(expr_code, mod.__dict__, mod.__dict__)
-                else:
-                    return_value = callable_target()
-                has_return = True
+                try:
+                    if expr_code is not None:
+                        return_value = eval(expr_code, mod.__dict__, mod.__dict__)
+                    else:
+                        return_value = callable_target()
+                    has_return = True
+                except SystemExit as exc:
+                    code = exc.code
+                    if code not in (None, 0):
+                        raise RuntimeError(f"Workload exited with status {code}") from exc
         finally:
             elapsed_ns = time.perf_counter_ns() - t0
             if measure_memory:
@@ -468,9 +473,14 @@ def _execute_workload_once(
             sys.argv = saved_argv
             _purge_project_modules(root_real, baseline_modules)
     elif entry_real:
-        compiled_script = None
+        # Compile both candidate and original entry scripts outside the timing window
+        # so disk I/O and AST parsing do not skew baseline vs candidate measurements.
         if candidate_source is not None and _norm_path(entry_real) == _norm_path(target_real):
-            compiled_script = compile(candidate_source, entry_real, "exec")
+            script_source = candidate_source
+        else:
+            with open(entry_real, "r", encoding="utf-8", errors="replace") as fh:
+                script_source = fh.read()
+        compiled_script = compile(script_source, entry_real, "exec")
 
         with _candidate_import_context(target_real, candidate_source):
             if measure_memory:
@@ -479,16 +489,18 @@ def _execute_workload_once(
             try:
                 with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
                     sys.argv = [entry_real, *entry_args]
-                    if compiled_script is not None:
-                        ns: dict[str, Any] = {
-                            "__name__": "__main__",
-                            "__file__": entry_real,
-                            "__package__": None,
-                            "__cached__": None,
-                        }
+                    ns: dict[str, Any] = {
+                        "__name__": "__main__",
+                        "__file__": entry_real,
+                        "__package__": None,
+                        "__cached__": None,
+                    }
+                    try:
                         exec(compiled_script, ns, ns)
-                    else:
-                        runpy.run_path(entry_real, run_name="__main__")
+                    except SystemExit as exc:
+                        code = exc.code
+                        if code not in (None, 0):
+                            raise RuntimeError(f"Script exited with status {code}") from exc
             finally:
                 elapsed_ns = time.perf_counter_ns() - t0
                 if measure_memory:
@@ -689,7 +701,7 @@ def main() -> int:
         correctness_status = "failed"
     elif test_status == "passed" and workload_equiv_status in ("passed", "not-run"):
         correctness_status = "passed"
-    elif workload_equiv_status == "passed" and test_status in ("no-tests", "skipped", "inconclusive"):
+    elif workload_equiv_status == "passed" and test_status in ("no-tests", "skipped"):
         correctness_status = "passed"
     else:
         correctness_status = "inconclusive"
