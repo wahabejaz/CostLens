@@ -1,9 +1,15 @@
 import * as vscode from 'vscode';
 import {
+  savePdfReportWithDialog,
   showOptimizationComparisonReportWebview,
   showPostExecutionReportWebview,
   showPreExecutionReportWebview,
 } from '../providers/reportWebview';
+import {
+  renderOptimizationComparisonReportHtml,
+  renderPostExecutionReportHtml,
+  renderPreExecutionReportHtml,
+} from '../reporting/htmlExporter';
 import {
   buildOptimizationComparisonReport,
   buildPostExecutionReport,
@@ -105,4 +111,116 @@ export async function runGenerateComparisonReportCommand(
 
   logger.info('Opened Optimization Comparison Report (Report C).');
   showOptimizationComparisonReportWebview(report);
+}
+
+/**
+ * Exports any available CostLens report (Report A, B, or C) directly to PDF.
+ */
+export async function runExportReportPdfCommand(
+  store: WorkspaceStateStore,
+  logger: Logger,
+  extensionPath: string
+): Promise<boolean> {
+  if (!store.getSnapshot().analysisSummary) {
+    const analyzed = await runAnalyzeProjectCommand(store, logger, extensionPath);
+    if (!analyzed) {
+      return false;
+    }
+  }
+
+  const snapshot = store.getSnapshot();
+  if (!snapshot.scanSummary) {
+    return false;
+  }
+
+  type ReportPick = vscode.QuickPickItem & { reportKind: 'A' | 'B' | 'C' };
+  const availablePicks: ReportPick[] = [];
+  if (snapshot.benchmarkSummary) {
+    availablePicks.push({
+      label: 'Optimization Comparison Report (Report C)',
+      description: 'Before/after benchmark comparison',
+      reportKind: 'C',
+    });
+  }
+  if (snapshot.profilingSummary) {
+    availablePicks.push({
+      label: 'Post-Execution Cost Report (Report B)',
+      description: 'Measured runtime profile & correlation',
+      reportKind: 'B',
+    });
+  }
+  if (snapshot.analysisSummary) {
+    availablePicks.push({
+      label: 'Pre-Execution Cost Report (Report A)',
+      description: 'Static complexity & cost estimates',
+      reportKind: 'A',
+    });
+  }
+
+  if (availablePicks.length === 0) {
+    vscode.window.showWarningMessage(
+      'CostLens: Analyze a project before exporting a PDF report.'
+    );
+    return false;
+  }
+
+  let chosen = availablePicks[0];
+  if (availablePicks.length > 1) {
+    const picked = await vscode.window.showQuickPick(availablePicks, {
+      placeHolder: 'Select which CostLens report to export as PDF',
+      ignoreFocusOut: true,
+    });
+    if (!picked) {
+      return false;
+    }
+    chosen = picked;
+  }
+
+  let defaultName: string;
+  let standaloneHtml: string;
+  if (chosen.reportKind === 'C' && snapshot.benchmarkSummary) {
+    const report = buildOptimizationComparisonReport({
+      scanSummary: snapshot.scanSummary,
+      benchmarkSummary: snapshot.benchmarkSummary,
+      findings: snapshot.findings,
+    });
+    defaultName = 'costlens-optimization-comparison-report.pdf';
+    standaloneHtml = renderOptimizationComparisonReportHtml(report, {
+      includeExportButton: false,
+    });
+  } else if (chosen.reportKind === 'B' && snapshot.profilingSummary) {
+    const report = buildPostExecutionReport({
+      scanSummary: snapshot.scanSummary,
+      profilingSummary: snapshot.profilingSummary,
+      findings: snapshot.findings,
+    });
+    defaultName = 'costlens-post-execution-report.pdf';
+    standaloneHtml = renderPostExecutionReportHtml(report, {
+      includeExportButton: false,
+    });
+  } else if (snapshot.analysisSummary) {
+    const report = buildPreExecutionReport({
+      scanSummary: snapshot.scanSummary,
+      analysisSummary: snapshot.analysisSummary,
+      findings: snapshot.findings,
+      toolchain: snapshot.pythonToolchain,
+      cppToolchain: snapshot.cppToolchain,
+    });
+    defaultName = 'costlens-pre-execution-report.pdf';
+    standaloneHtml = renderPreExecutionReportHtml(report, {
+      includeExportButton: false,
+    });
+  } else {
+    return false;
+  }
+
+  const ok = await savePdfReportWithDialog(
+    snapshot.scanSummary.rootPath,
+    defaultName,
+    standaloneHtml
+  );
+  if (ok) {
+    logger.info(`Exported CostLens Report ${chosen.reportKind} as PDF.`);
+  }
+  return ok;
 }

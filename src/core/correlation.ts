@@ -293,9 +293,10 @@ export function correlateFindings(
         ? `, ${formatBytes(fn.allocatedBytes)} allocated`
         : '';
 
+    const langPrefix = fn.language === 'cpp' ? 'cpp' : 'py';
     correlatedFindings.push({
-      id: `py-rt-${rtCounter++}`,
-      language: 'python',
+      id: `${langPrefix}-rt-${rtCounter++}`,
+      language: fn.language,
       filePath: fn.filePath,
       relativePath: fn.relativePath,
       functionName: fn.qualifiedName,

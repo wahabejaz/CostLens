@@ -150,7 +150,9 @@ export function parseScaleneJson(
   const files = payload.files ?? {};
 
   for (const [rawFilePath, fileData] of Object.entries(files)) {
-    const resolvedFile = path.resolve(rawFilePath);
+    const resolvedFile = path.isAbsolute(rawFilePath)
+      ? path.resolve(rawFilePath)
+      : path.resolve(options.rootPath, rawFilePath);
     if (!isPathInsideRoot(options.rootPath, resolvedFile)) {
       continue;
     }
