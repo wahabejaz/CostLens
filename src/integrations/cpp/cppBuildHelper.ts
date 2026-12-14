@@ -1,6 +1,10 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { isPathInsideRoot } from '../../security/pathValidator';
+import {
+  canonicalizePathSync,
+  getCanonicalRelativePath,
+  isPathInsideRoot,
+} from '../../security/pathValidator';
 import { parseCliArgs } from '../../utils/cliArgs';
 import { CppCompilerSpec } from '../toolManager';
 
@@ -222,7 +226,7 @@ export async function parseCompileCommandsJson(
 }
 
 export function normalizeComparePath(p: string): string {
-  const resolved = path.resolve(p);
+  const resolved = canonicalizePathSync(p);
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
@@ -276,7 +280,8 @@ export function rebaseFlagsForStagedWorkspace(
   rootPath: string,
   stageDir: string
 ): string[] {
-  const rootResolved = path.resolve(rootPath);
+  const rootResolved = canonicalizePathSync(rootPath);
+  const stageResolved = canonicalizePathSync(stageDir);
   return flags.map((flag) => {
     const prefix = flag.startsWith('/I') ? '/I' : flag.startsWith('-I') ? '-I' : undefined;
     if (!prefix || flag.length <= 2) {
@@ -284,8 +289,11 @@ export function rebaseFlagsForStagedWorkspace(
     }
     const dirPath = flag.slice(2);
     if (path.isAbsolute(dirPath) && isPathInsideRoot(rootResolved, dirPath)) {
-      const rel = path.relative(rootResolved, dirPath);
-      return `${prefix}${rel ? path.join(stageDir, rel) : stageDir}`;
+      const rel = getCanonicalRelativePath(rootResolved, dirPath);
+      const rebased = rel ? path.resolve(stageResolved, rel) : stageResolved;
+      if (isPathInsideRoot(stageResolved, rebased)) {
+        return `${prefix}${rebased}`;
+      }
     }
     return flag;
   });
@@ -387,9 +395,9 @@ export async function resolveCompanionCppSources(
   entryFile: string,
   compileCommands?: readonly CompileCommandInfo[]
 ): Promise<string[]> {
-  const rootResolved = path.resolve(rootPath);
+  const rootResolved = canonicalizePathSync(rootPath);
   const entryNorm = normalizeComparePath(entryFile);
-  const entryRel = path.relative(rootResolved, path.resolve(entryFile)).replace(/\\/g, '/').toLowerCase();
+  const entryRel = getCanonicalRelativePath(rootResolved, entryFile).replace(/\\/g, '/').toLowerCase();
   const entryInTestDir = /(?:^|\/)(?:test|tests)\//.test(entryRel);
   const candidates = new Set<string>();
 
@@ -397,7 +405,7 @@ export async function resolveCompanionCppSources(
     for (const cc of compileCommands) {
       const ext = path.extname(cc.filePath).toLowerCase();
       if (CPP_SOURCE_EXTS.has(ext) && normalizeComparePath(cc.filePath) !== entryNorm) {
-        candidates.add(path.resolve(cc.filePath));
+        candidates.add(canonicalizePathSync(cc.filePath));
       }
     }
   } else {
@@ -419,7 +427,7 @@ export async function resolveCompanionCppSources(
         if (ent.isFile()) {
           const ext = path.extname(ent.name).toLowerCase();
           if (CPP_SOURCE_EXTS.has(ext)) {
-            const full = path.resolve(dir, ent.name);
+            const full = canonicalizePathSync(path.join(dir, ent.name));
             if (normalizeComparePath(full) !== entryNorm) {
               candidates.add(full);
             }
@@ -437,7 +445,7 @@ export async function resolveCompanionCppSources(
       if (hasMainEntrypoint(text)) {
         continue;
       }
-      const rel = path.relative(rootResolved, filePath).replace(/\\/g, '/').toLowerCase();
+      const rel = getCanonicalRelativePath(rootResolved, filePath).replace(/\\/g, '/').toLowerCase();
       const inTestDir = /(?:^|\/)(?:test|tests)\//.test(rel);
       if (!entryInTestDir && inTestDir) {
         continue;
@@ -469,8 +477,13 @@ export async function stageCppWorkspaceCopy(
   stagedTarget: string;
   toStagedPath: (absPath: string) => string;
 }> {
-  const rootResolved = path.resolve(rootPath);
-  const targetResolved = path.resolve(targetFile);
+  const rootResolved = canonicalizePathSync(rootPath);
+  const tmpResolved = canonicalizePathSync(tmpDir);
+  const targetResolved = canonicalizePathSync(targetFile);
+
+  if (!isPathInsideRoot(rootResolved, targetResolved)) {
+    throw new Error(`Security violation: target "${targetFile}" escapes project root "${rootPath}".`);
+  }
 
   const walkCopy = async (dir: string) => {
     let entries: fs.Dirent[];
@@ -494,8 +507,11 @@ export async function stageCppWorkspaceCopy(
           ext === '.cmake' ||
           ent.name.toLowerCase() === 'cmakelists.txt'
         ) {
-          const rel = path.relative(rootResolved, srcPath);
-          const dst = path.join(tmpDir, rel);
+          const rel = getCanonicalRelativePath(rootResolved, srcPath);
+          const dst = path.resolve(tmpResolved, rel);
+          if (!isPathInsideRoot(tmpResolved, dst)) {
+            throw new Error(`Security violation: staged file "${dst}" escapes staging directory "${tmpDir}".`);
+          }
           await fs.promises.mkdir(path.dirname(dst), { recursive: true });
           await fs.promises.copyFile(srcPath, dst);
         }
@@ -505,15 +521,22 @@ export async function stageCppWorkspaceCopy(
 
   await walkCopy(rootResolved);
 
-  const targetRel = path.relative(rootResolved, targetResolved);
-  const stagedTarget = path.join(tmpDir, targetRel);
+  const targetRel = getCanonicalRelativePath(rootResolved, targetResolved);
+  const stagedTarget = path.resolve(tmpResolved, targetRel);
+  if (!isPathInsideRoot(tmpResolved, stagedTarget)) {
+    throw new Error(`Security violation: staged target "${stagedTarget}" escapes staging directory "${tmpDir}".`);
+  }
   await fs.promises.mkdir(path.dirname(stagedTarget), { recursive: true });
   await fs.promises.writeFile(stagedTarget, candidateCode, 'utf8');
 
   const toStagedPath = (absPath: string): string => {
-    const resolved = path.resolve(absPath);
+    const resolved = canonicalizePathSync(absPath);
     if (isPathInsideRoot(rootResolved, resolved)) {
-      return path.join(tmpDir, path.relative(rootResolved, resolved));
+      const rel = getCanonicalRelativePath(rootResolved, resolved);
+      const staged = rel ? path.resolve(tmpResolved, rel) : tmpResolved;
+      if (isPathInsideRoot(tmpResolved, staged)) {
+        return staged;
+      }
     }
     return resolved;
   };

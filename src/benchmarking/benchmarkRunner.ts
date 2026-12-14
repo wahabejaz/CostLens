@@ -13,7 +13,11 @@ import {
 import { prepareOptimizationCandidate } from '../core/optimizationEngine';
 import { resolvePythonScriptsDir } from '../integrations/python/pythonStaticAnalyzer';
 import { CppToolchainStatus, PythonToolchainStatus } from '../integrations/toolManager';
-import { isPathInsideRoot, resolveSafePath } from '../security/pathValidator';
+import {
+  getCanonicalRelativePath,
+  isPathInsideRoot,
+  resolveSafePath,
+} from '../security/pathValidator';
 import { runProcess } from '../security/processRunner';
 import { toPosixPath } from '../utils/platform';
 import { runCppOptimizationBenchmark } from './cppBenchmarkRunner';
@@ -457,7 +461,7 @@ export async function runPythonOptimizationBenchmark(
       : `Python ${python.version}`,
     inputDescription:
       rawEnv.inputDescription ??
-      (entrySafe ? toPosixPath(path.relative(rootPath, entrySafe)) : finding.functionName ?? 'N/A'),
+      (entrySafe ? toPosixPath(getCanonicalRelativePath(rootPath, entrySafe)) : finding.functionName ?? 'N/A'),
     profilerTool: rawEnv.runnerTool ?? 'costlens-benchmark-runner',
     toolVersion: rawEnv.toolVersion ?? '1.0',
     limitations,
@@ -571,7 +575,7 @@ export async function benchmarkOptimizationBatch(options: {
   let lastEnv: RuntimeEnvironment = buildFallbackEnvironment(
     fallbackPyToolchain,
     options.entryFile
-      ? toPosixPath(path.relative(options.rootPath, options.entryFile))
+      ? toPosixPath(getCanonicalRelativePath(options.rootPath, options.entryFile))
       : 'function-level',
     []
   );
@@ -666,7 +670,7 @@ export async function benchmarkOptimizationBatch(options: {
     benchmarkedAt: new Date().toISOString(),
     durationMs: Date.now() - startedAt,
     entryRelativePath: options.entryFile
-      ? toPosixPath(path.relative(options.rootPath, options.entryFile))
+      ? toPosixPath(getCanonicalRelativePath(options.rootPath, options.entryFile))
       : undefined,
     runs: Math.max(1, options.runs ?? 7),
     warmupRuns: Math.max(0, options.warmupRuns ?? 2),

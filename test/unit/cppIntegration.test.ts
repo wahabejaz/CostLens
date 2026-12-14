@@ -1,4 +1,5 @@
 import * as assert from 'assert';
+import * as cp from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -1865,5 +1866,83 @@ describe('Phase 6 — C++ Integration (Static Analysis, Callgrind, Optimizations
       res.findings.some((f) => f.functionName === 'hash_lookup_in_loop' && f.category === 'inefficient-lookup'),
       false
     );
+  });
+
+  it('maintains C++ companion resolution, flag rebasing, and staging containment across Windows 8.3 short paths', async () => {
+    const baseDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'costlens-cpp-stage proj~1-'));
+    const wsRoot = path.join(baseDir, 'ws root');
+    const stageDir = path.join(baseDir, 'stage dir');
+    try {
+      await fs.promises.mkdir(path.join(wsRoot, 'include'), { recursive: true });
+      await fs.promises.mkdir(stageDir, { recursive: true });
+
+      const mainCpp = path.join(wsRoot, 'main.cpp');
+      const helperCpp = path.join(wsRoot, 'helper.cpp');
+      const headerHpp = path.join(wsRoot, 'include', 'calc.hpp');
+      await fs.promises.writeFile(headerHpp, '#pragma once\nint compute(int x);\n', 'utf8');
+      await fs.promises.writeFile(helperCpp, '#include "include/calc.hpp"\nint compute(int x) { return x + 1; }\n', 'utf8');
+      await fs.promises.writeFile(mainCpp, '#include "include/calc.hpp"\nint main() { return compute(1); }\n', 'utf8');
+
+      let shortWsRoot = wsRoot;
+      let shortStageDir = stageDir;
+      if (process.platform === 'win32') {
+        const resolveShort = (p: string) =>
+          cp
+            .spawnSync('cmd.exe', ['/d', '/c', 'for %I in ("%COSTLENS_P%") do @echo %~sI'], {
+              env: { ...process.env, COSTLENS_P: p },
+              encoding: 'utf8',
+              shell: false,
+              windowsHide: true,
+            })
+            .stdout?.trim()
+            .replace(/^"+|"+$/g, '');
+        const sWs = resolveShort(wsRoot);
+        const sStage = resolveShort(stageDir);
+        if (sWs && sWs.includes('~') && fs.existsSync(sWs)) {
+          shortWsRoot = sWs;
+        }
+        if (sStage && sStage.includes('~') && fs.existsSync(sStage)) {
+          shortStageDir = sStage;
+        }
+      }
+
+      const longMain = await fs.promises.realpath(mainCpp);
+      const longHeaderDir = await fs.promises.realpath(path.join(wsRoot, 'include'));
+      const companions = await resolveCompanionCppSources(shortWsRoot, longMain);
+      assert.strictEqual(companions.length, 1);
+      assert.strictEqual(path.basename(companions[0]), 'helper.cpp');
+
+      const rebased = rebaseFlagsForStagedWorkspace(
+        ['-O2', `-I${longHeaderDir}`],
+        shortWsRoot,
+        shortStageDir
+      );
+      const rebasedInclude = rebased.find((f) => f.startsWith('-I'))?.slice(2);
+      assert.ok(rebasedInclude);
+      assert.strictEqual(rebasedInclude.includes('..'), false);
+      assert.strictEqual(path.basename(rebasedInclude), 'include');
+
+      const { stagedTarget, toStagedPath } = await stageCppWorkspaceCopy(
+        shortWsRoot,
+        shortStageDir,
+        longMain,
+        '// modified\nint main() { return 0; }\n'
+      );
+      assert.strictEqual(stagedTarget.includes('..'), false);
+      assert.strictEqual(path.basename(stagedTarget), 'main.cpp');
+      const origMainText = await fs.promises.readFile(mainCpp, 'utf8');
+      assert.ok(origMainText.includes('compute(1)'), 'Original main.cpp must never be modified during staging');
+      assert.strictEqual(path.basename(toStagedPath(longMain)), 'main.cpp');
+
+      // Out-of-root target must be rejected rather than writing outside staging directory
+      const outsideCpp = path.join(baseDir, 'outside.cpp');
+      await fs.promises.writeFile(outsideCpp, 'int x = 0;\n', 'utf8');
+      await assert.rejects(
+        () => stageCppWorkspaceCopy(shortWsRoot, shortStageDir, outsideCpp, 'int x = 1;\n'),
+        /Security violation/
+      );
+    } finally {
+      await fs.promises.rm(baseDir, { recursive: true, force: true });
+    }
   });
 });

@@ -1,4 +1,5 @@
 import * as assert from 'assert';
+import * as cp from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -556,6 +557,59 @@ describe('Python Runtime Profiling (Phase 3)', () => {
       );
       assert.strictEqual(relScalene.functions.length, 1);
       assert.strictEqual(relScalene.functions[0].relativePath, 'builtins_work.py');
+    } finally {
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('handles unusual tilde directory names and Windows 8.3 short-path root/entry pairs cleanly', async function () {
+    this.timeout(15000);
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'costlens-shortpath-proj ~1-'));
+    try {
+      const subDir = path.join(tmpRoot, 'mod~1');
+      await fs.promises.mkdir(subDir, { recursive: true });
+      const scriptPath = path.join(subDir, 'app_work.py');
+      await fs.promises.writeFile(
+        scriptPath,
+        [
+          'def compute_value():',
+          '    return sum(i * i for i in range(15000))',
+          'if __name__ == "__main__":',
+          '    print(compute_value())',
+        ].join('\n'),
+        'utf8'
+      );
+
+      let testRoot = tmpRoot;
+      if (process.platform === 'win32') {
+        const shortRoot = cp
+          .spawnSync('cmd.exe', ['/d', '/c', 'for %I in ("%COSTLENS_TMP%") do @echo %~sI'], {
+            env: { ...process.env, COSTLENS_TMP: tmpRoot },
+            encoding: 'utf8',
+            shell: false,
+            windowsHide: true,
+          })
+          .stdout?.trim()
+          .replace(/^"+|"+$/g, '');
+        if (shortRoot && shortRoot.includes('~') && fs.existsSync(shortRoot)) {
+          testRoot = shortRoot;
+        }
+      }
+
+      const toolchain = await detectPythonToolchain({ rootPath: testRoot });
+      assert.ok(toolchain.python);
+
+      const summary = await runPythonRuntimeProfiler({
+        rootPath: testRoot,
+        entryFile: scriptPath,
+        toolchain,
+        mode: 'builtin',
+      });
+
+      assert.strictEqual(summary.entryRelativePath, 'mod~1/app_work.py');
+      const fn = summary.functions.find((f) => f.qualifiedName === 'compute_value');
+      assert.ok(fn);
+      assert.strictEqual(fn.relativePath, 'mod~1/app_work.py');
     } finally {
       await fs.promises.rm(tmpRoot, { recursive: true, force: true });
     }

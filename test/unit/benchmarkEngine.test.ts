@@ -1,4 +1,5 @@
 import * as assert from 'assert';
+import * as cp from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -871,6 +872,100 @@ describe('Phase 5 — Benchmarking Engine & Report C', () => {
       });
       assert.strictEqual(mixedBatch.summary.inconclusiveCount, 1);
       assert.strictEqual(mixedBatch.summary.failedCount, 0);
+    } finally {
+      await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('produces clean workspace-relative labels when rootPath uses Windows 8.3 short paths', async function () {
+    this.timeout(15000);
+    const tmpRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'costlens-bench short~1-'));
+    try {
+      const subDir = path.join(tmpRoot, 'pkg');
+      await fs.promises.mkdir(subDir, { recursive: true });
+      const pyFile = path.join(subDir, 'algo.py');
+      await fs.promises.writeFile(
+        pyFile,
+        [
+          'def has_item(items, target):',
+          '    return target in items',
+          '',
+          'if __name__ == "__main__":',
+          '    print(has_item([1, 2, 3], 2))',
+          '',
+        ].join('\n'),
+        'utf8'
+      );
+
+      let shortRoot = tmpRoot;
+      if (process.platform === 'win32') {
+        const out = cp
+          .spawnSync('cmd.exe', ['/d', '/c', 'for %I in ("%COSTLENS_P%") do @echo %~sI'], {
+            env: { ...process.env, COSTLENS_P: tmpRoot },
+            encoding: 'utf8',
+            shell: false,
+            windowsHide: true,
+          })
+          .stdout?.trim()
+          .replace(/^"+|"+$/g, '');
+        if (out && out.includes('~') && fs.existsSync(out)) {
+          shortRoot = out;
+        }
+      }
+
+      const toolchain = await detectPythonToolchain({ rootPath: shortRoot });
+      assert.ok(toolchain.python);
+      const longPyFile = await fs.promises.realpath(pyFile);
+      const finding: CostFinding = {
+        id: 'bench-short-1',
+        language: 'python',
+        filePath: longPyFile,
+        relativePath: 'pkg/algo.py',
+        functionName: 'has_item',
+        range: { start: { line: 1, column: 1 }, end: { line: 2, column: 25 } },
+        category: 'inefficient-lookup',
+        severity: 'high',
+        sourceTool: 'python-ast',
+        title: 'Membership check on list',
+        explanation: 'Uses list lookup.',
+        rationale: 'O(n) scan.',
+        suggestedImprovement: 'Use set.',
+        optimization: {
+          ruleId: 'py-set-membership',
+          title: 'Convert list to set',
+          strategyTitle: 'Convert list to set',
+          category: 'algorithmic',
+          transformationKind: 'code-transformation',
+          evidenceSource: 'static-estimate',
+          confidence: 'medium',
+          priorityScore: 60,
+          explanation: 'Set lookup is O(1).',
+          rationale: 'Hash lookup.',
+          assumptions: [],
+          behaviorPreservationNotes: [],
+          edgeCaseWarnings: [],
+          editPreview: {
+            filePath: longPyFile,
+            targetRange: { start: { line: 1, column: 1 }, end: { line: 2, column: 25 } },
+            originalSnippet: 'def has_item(items, target):\n    return target in items',
+            suggestedSnippet: 'def has_item(items, target):\n    return target in set(items)',
+            isSafeAutoApply: true,
+          },
+          correctnessStatus: 'unverified',
+        },
+      };
+
+      const batch = await benchmarkOptimizationBatch({
+        rootPath: shortRoot,
+        findings: [finding],
+        toolchain,
+        entryFile: longPyFile,
+        runs: 1,
+        warmupRuns: 0,
+      });
+
+      assert.strictEqual(batch.summary.entryRelativePath, 'pkg/algo.py');
+      assert.strictEqual(batch.summary.environment.inputDescription.includes('..'), false);
     } finally {
       await fs.promises.rm(tmpRoot, { recursive: true, force: true });
     }

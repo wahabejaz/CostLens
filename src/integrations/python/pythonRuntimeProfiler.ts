@@ -8,7 +8,12 @@ import {
   SourceRange,
   TimeitMeasurement,
 } from '../../core/findings';
-import { isPathInsideRoot, resolveSafePath } from '../../security/pathValidator';
+import {
+  canonicalizePathSync,
+  getCanonicalRelativePath,
+  isPathInsideRoot,
+  resolveSafePath,
+} from '../../security/pathValidator';
 import { runProcess } from '../../security/processRunner';
 import { isWindows, toPosixPath } from '../../utils/platform';
 import { PythonCommandSpec, PythonToolchainStatus } from '../toolManager';
@@ -107,8 +112,13 @@ export interface ParsedScaleneData {
 const MB_TO_BYTES = 1024 * 1024;
 
 function makeRelative(rootPath: string, filePath: string): string {
-  const rel = path.relative(rootPath, filePath);
-  return toPosixPath(rel || path.basename(filePath));
+  const rel = getCanonicalRelativePath(rootPath, filePath);
+  return toPosixPath(rel || path.basename(canonicalizePathSync(filePath)));
+}
+
+function normalizeFileLookupKey(targetPath: string): string {
+  const canonical = canonicalizePathSync(targetPath);
+  return isWindows() ? canonical.toLowerCase() : canonical;
 }
 
 function formatInputDescription(entryRelativePath: string, args: readonly string[]): string {
@@ -411,18 +421,18 @@ export function mergeScaleneAndBuiltin(
 ): { functions: ProfiledFunctionSummary[]; totalRunTimeMs: number; peakMemoryBytes?: number } {
   const scaleneByFile = new Map<string, ProfiledFunctionSummary[]>();
   for (const sf of scalene.functions) {
-    const resolvedFile = path.resolve(sf.filePath);
-    const list = scaleneByFile.get(resolvedFile) ?? [];
+    const fileKey = normalizeFileLookupKey(sf.filePath);
+    const list = scaleneByFile.get(fileKey) ?? [];
     list.push(sf);
-    scaleneByFile.set(resolvedFile, list);
+    scaleneByFile.set(fileKey, list);
   }
 
   const builtinNameCountsByFile = new Map<string, Map<string, number>>();
   for (const bf of builtin.functions) {
-    const resolvedFile = path.resolve(bf.filePath);
-    const counts = builtinNameCountsByFile.get(resolvedFile) ?? new Map<string, number>();
+    const fileKey = normalizeFileLookupKey(bf.filePath);
+    const counts = builtinNameCountsByFile.get(fileKey) ?? new Map<string, number>();
     counts.set(bf.name, (counts.get(bf.name) ?? 0) + 1);
-    builtinNameCountsByFile.set(resolvedFile, counts);
+    builtinNameCountsByFile.set(fileKey, counts);
   }
 
   const merged: ProfiledFunctionSummary[] = [];
@@ -475,9 +485,10 @@ export function mergeScaleneAndBuiltin(
   };
 
   for (const bf of builtin.functions) {
-    const resolvedFile = path.resolve(bf.filePath);
+    const resolvedFile = canonicalizePathSync(bf.filePath);
+    const fileKey = normalizeFileLookupKey(resolvedFile);
     const relativePath = makeRelative(rootPath, resolvedFile);
-    const sc = findBestScaleneMatch(resolvedFile, bf);
+    const sc = findBestScaleneMatch(fileKey, bf);
     if (sc) {
       usedScalene.add(sc);
     }

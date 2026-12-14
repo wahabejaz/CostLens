@@ -23,7 +23,11 @@ import {
   stageCppWorkspaceCopy,
 } from '../integrations/cpp/cppBuildHelper';
 import { CppToolchainStatus } from '../integrations/toolManager';
-import { isPathInsideRoot, resolveSafePath } from '../security/pathValidator';
+import {
+  getCanonicalRelativePath,
+  isPathInsideRoot,
+  resolveSafePath,
+} from '../security/pathValidator';
 import { runProcess } from '../security/processRunner';
 import { toPosixPath } from '../utils/platform';
 import { buildBenchmarkMetricsFromSamples, isAdvisoryOnlyEditPreview } from './benchmarkRunner';
@@ -901,7 +905,7 @@ export async function runCppOptimizationBenchmark(
         : 'C++ compiler unavailable',
       compilerFlags: compileFlags,
       inputDescription: options.entryFile
-        ? toPosixPath(path.relative(rootPath, options.entryFile))
+        ? toPosixPath(getCanonicalRelativePath(rootPath, options.entryFile))
         : finding.relativePath,
       profilerTool: 'costlens-cpp-benchmark',
       toolVersion: '1.0',
@@ -1366,7 +1370,7 @@ export async function runCppOptimizationBenchmark(
       os: `${os.platform()} ${os.release()}`,
       runtimeOrCompilerVersion: `${options.toolchain.compiler.kind} ${options.toolchain.compiler.version}`,
       compilerFlags: effectiveFlags,
-      inputDescription: `${toPosixPath(path.relative(rootPath, entrySafe))} ${args.join(' ')}`.trim(),
+      inputDescription: `${toPosixPath(getCanonicalRelativePath(rootPath, entrySafe))} ${args.join(' ')}`.trim(),
       profilerTool: `${options.toolchain.compiler.kind}-benchmark`,
       toolVersion: options.toolchain.compiler.version,
       limitations,
