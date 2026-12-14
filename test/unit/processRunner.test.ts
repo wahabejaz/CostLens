@@ -1,4 +1,7 @@
 import * as assert from 'assert';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import { runProcess } from '../../src/security/processRunner';
 
 describe('processRunner', () => {
@@ -43,5 +46,37 @@ describe('processRunner', () => {
 
     assert.strictEqual(res.truncated, true);
     assert.ok(Buffer.byteLength(res.stdout, 'utf8') <= 512);
+  });
+
+  it('terminates spawned child process trees on timeout', async () => {
+    const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'costlens-proctree-'));
+    const pidFile = path.join(tmpDir, 'child.pid');
+    const parentScript = [
+      'const { spawn } = require("child_process");',
+      'const fs = require("fs");',
+      'const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { stdio: "ignore" });',
+      `fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));`,
+      'setTimeout(() => {}, 30000);',
+    ].join('\n');
+
+    try {
+      const res = await runProcess(process.execPath, ['-e', parentScript], {
+        timeoutMs: 400,
+      });
+      assert.strictEqual(res.timedOut, true);
+      if (fs.existsSync(pidFile)) {
+        const childPid = Number(await fs.promises.readFile(pidFile, 'utf8'));
+        await new Promise((r) => setTimeout(r, 250));
+        let alive = true;
+        try {
+          process.kill(childPid, 0);
+        } catch {
+          alive = false;
+        }
+        assert.strictEqual(alive, false, `Grandchild PID ${childPid} should be terminated`);
+      }
+    } finally {
+      await fs.promises.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

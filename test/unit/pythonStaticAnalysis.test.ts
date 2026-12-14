@@ -283,4 +283,34 @@ describe('Python Static Analysis (Phase 2)', () => {
       await fs.promises.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('never executes top-level code inside inspected Python files during static AST or Radon analysis', async () => {
+    const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'costlens-noexec-'));
+    const sentinel = path.join(tmpDir, 'executed_side_effect.txt');
+    const dangerousPy = path.join(tmpDir, 'dangerous.py');
+    try {
+      await fs.promises.writeFile(
+        dangerousPy,
+        [
+          'import pathlib, sys',
+          `pathlib.Path(${JSON.stringify(sentinel)}).write_text("pwned")`,
+          'def sample(items):',
+          '    return [x for x in items]',
+        ].join('\n'),
+        'utf8'
+      );
+
+      const toolchain = await detectPythonToolchain({ rootPath: tmpDir });
+      assert.ok(toolchain.python);
+      const raw = await runPythonStaticAnalyzers({
+        rootPath: tmpDir,
+        filePaths: [dangerousPy],
+        toolchain,
+      });
+      assert.strictEqual(raw.astResults[0]?.functions.length, 1);
+      assert.strictEqual(fs.existsSync(sentinel), false, 'Static analysis must NEVER execute inspected source code');
+    } finally {
+      await fs.promises.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -1,0 +1,65 @@
+name: Release CostLens VSIX
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag name (e.g. v0.1.0) when triggered manually'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  package-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install Python test tools
+        run: python -m pip install radon pytest
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Compile and run unit tests
+        run: |
+          npm run compile
+          npm run test:unit
+
+      - name: Package Windows x64 VSIX and generate SHA-256 checksum
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json | ConvertFrom-Json).version
+          $vsixName = "costlens-win32-x64-$version.vsix"
+          npx vsce ls
+          npx vsce package --target win32-x64 --no-dependencies -o $vsixName
+          $hash = (Get-FileHash -Path $vsixName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $vsixName" | Out-File -FilePath "$vsixName.sha256" -Encoding ascii
+          "VSIX_NAME=$vsixName" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Publish GitHub Release artifact
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            ${{ env.VSIX_NAME }}
+            ${{ env.VSIX_NAME }}.sha256

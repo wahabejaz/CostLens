@@ -3,8 +3,22 @@
   "displayName": "CostLens",
   "description": "Intelligent project-level code cost analysis and optimization extension for Python and C++.",
   "version": "0.1.0",
-  "publisher": "costlens",
+  "publisher": "wahabejaz",
   "license": "MIT",
+  "icon": "resources/costlens-icon.png",
+  "galleryBanner": {
+    "color": "#111827",
+    "theme": "dark"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wahabejaz/CostLens.git"
+  },
+  "homepage": "https://github.com/wahabejaz/CostLens#readme",
+  "bugs": {
+    "url": "https://github.com/wahabejaz/CostLens/issues"
+  },
+  "qna": "marketplace",
   "engines": {
     "vscode": "^1.85.0"
   },
@@ -25,6 +39,19 @@
   "activationEvents": [
     "onStartupFinished"
   ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Project scanning, Python AST analysis, and structural C++ analysis work safely in Restricted Mode. Runtime profiling, benchmarking, and workspace-configured tool paths require a trusted workspace.",
+      "restrictedConfigurations": [
+        "costlens.pythonPath",
+        "costlens.cppCompilerPath",
+        "costlens.clangTidyPath",
+        "costlens.googleBenchmarkPath",
+        "costlens.profilerMode"
+      ]
+    }
+  },
   "main": "./dist/extension.js",
   "contributes": {
     "viewsContainers": {
@@ -98,6 +125,11 @@
         "command": "costlens.exportReportPdf",
         "title": "CostLens: Export Report as PDF",
         "icon": "$(file-pdf)"
+      },
+      {
+        "command": "costlens.checkEnvironment",
+        "title": "CostLens: Check Environment & Dependencies",
+        "icon": "$(checklist)"
       },
       {
         "command": "costlens.refreshDashboard",
@@ -336,6 +368,7 @@
   },
   "scripts": {
     "typecheck": "tsc -p ./ --noEmit",
+    "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./ --noEmit && node esbuild.config.mjs",
     "watch": "node esbuild.config.mjs --watch",
     "compile-tests": "tsc -p tsconfig.test.json",
@@ -348,8 +381,9 @@
     "@types/node": "^20.17.19",
     "@types/vscode": "^1.85.0",
     "@vscode/test-electron": "^2.4.1",
-    "esbuild": "^0.24.2",
-    "mocha": "^10.8.2",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.2",
+    "mocha": "^12.0.3",
     "typescript": "^5.7.3"
   }
 }

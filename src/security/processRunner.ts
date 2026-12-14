@@ -62,14 +62,32 @@ export function runProcess(
     };
 
     const terminateChild = () => {
-      if (!child.killed) {
-        child.kill('SIGTERM');
-        setTimeout(() => {
-          if (!child.killed) {
-            child.kill('SIGKILL');
-          }
-        }, 1000).unref();
+      if (child.killed) {
+        return;
       }
+      if (process.platform === 'win32' && child.pid) {
+        try {
+          const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+            shell: false,
+            windowsHide: true,
+            stdio: 'ignore',
+          });
+          killer.unref();
+        } catch {
+          child.kill();
+        }
+      } else {
+        child.kill('SIGTERM');
+      }
+      setTimeout(() => {
+        if (!child.killed) {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // Ignore already-exited child
+          }
+        }
+      }, 1000).unref();
     };
 
     const onAbort = () => {

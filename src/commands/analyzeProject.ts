@@ -14,6 +14,7 @@ import {
   detectPythonToolchain,
   PythonToolchainStatus,
 } from '../integrations/toolManager';
+import { isWorkspaceTrusted } from '../security/workspaceTrust';
 import { Logger } from '../utils/logger';
 import { WorkspaceStateStore } from '../utils/workspaceState';
 import { runScanProjectCommand } from './scanProject';
@@ -23,6 +24,14 @@ export async function runAnalyzeProjectCommand(
   logger: Logger,
   extensionPath: string
 ): Promise<boolean> {
+  const activeOp = store.isOperationInProgress();
+  if (activeOp) {
+    vscode.window.showInformationMessage(
+      `CostLens: A ${activeOp} is already running. Please wait for it to finish or cancel it first.`
+    );
+    return false;
+  }
+
   if (!store.getSnapshot().scanSummary) {
     await runScanProjectCommand(store, logger);
   }
@@ -47,10 +56,19 @@ export async function runAnalyzeProjectCommand(
   const timeoutMs = config.get<number>('executionTimeoutMs', 30000);
   const cyclomaticThreshold = config.get<number>('cyclomaticComplexityThreshold', 10);
 
+  const untrustedWorkspace = !isWorkspaceTrusted();
+  if (untrustedWorkspace) {
+    logger.warn(
+      'Workspace is in Restricted Mode: skipping workspace .venv interpreters and external C++ compiler/clang-tidy execution.'
+    );
+  }
+
   store.setAnalyzing();
   logger.info(
     `Starting static analysis across ${pythonFiles.length} Python and ${cppFiles.length} C++ file(s)...`
   );
+
+  const controller = new AbortController();
 
   try {
     const startTime = Date.now();
@@ -59,105 +77,120 @@ export async function runAnalyzeProjectCommand(
       {
         location: vscode.ProgressLocation.Notification,
         title: 'CostLens: Analyzing project code statically...',
-        cancellable: false,
+        cancellable: true,
       },
-      async (progress) => {
-        const parts: NormalizedPythonAnalysis[] = [];
-        let pythonToolchain: PythonToolchainStatus | undefined;
-        let cppToolchain: CppToolchainStatus | undefined;
+      async (progress, token) => {
+        const cancelDisp = token.onCancellationRequested(() => controller.abort());
+        try {
+          const parts: NormalizedPythonAnalysis[] = [];
+          let pythonToolchain: PythonToolchainStatus | undefined;
+          let cppToolchain: CppToolchainStatus | undefined;
 
-        if (pythonFiles.length > 0) {
-          progress.report({ message: 'Checking Python & Radon toolchain...' });
-          pythonToolchain = await detectPythonToolchain({
-            rootPath: scanSummary.rootPath,
-            configuredPythonPath,
-            timeoutMs,
-          });
+          if (pythonFiles.length > 0) {
+            if (controller.signal.aborted) {
+              throw new Error('Static analysis was cancelled.');
+            }
+            progress.report({ message: 'Checking Python & Radon toolchain...' });
+            pythonToolchain = await detectPythonToolchain({
+              rootPath: scanSummary.rootPath,
+              configuredPythonPath,
+              timeoutMs,
+              untrustedWorkspace,
+            });
 
-          if (!pythonToolchain.python) {
-            if (cppFiles.length === 0) {
-              throw new Error(
-                'Python 3 interpreter not found. Install Python 3.10+ or set `costlens.pythonPath` in settings.'
+            if (!pythonToolchain.python) {
+              if (cppFiles.length === 0) {
+                throw new Error(
+                  'Python 3 interpreter not found. Install Python 3.10+ or set `costlens.pythonPath` in settings.'
+                );
+              }
+              logger.warn('Python 3 interpreter not found; skipping Python files and analyzing C++ files.');
+            } else {
+              logger.info(
+                `Using Python ${pythonToolchain.python.version} (${pythonToolchain.python.executablePath}); ` +
+                  `Radon: ${pythonToolchain.radon.available ? `v${pythonToolchain.radon.version}` : 'not installed'}` +
+                  (pythonToolchain.radon.reason ? ` (${pythonToolchain.radon.reason})` : '')
+              );
+
+              if (!pythonToolchain.radon.available && pythonToolchain.radon.installHint) {
+                logger.warn(`Radon missing: ${pythonToolchain.radon.installHint}`);
+                vscode.window.showWarningMessage(
+                  `CostLens: Radon is not installed (${pythonToolchain.radon.installHint}). Continuing with AST static analysis.`
+                );
+              }
+
+              progress.report({ message: `Analyzing ${pythonFiles.length} Python file(s)...` });
+              const rawPy = await runPythonStaticAnalyzers({
+                rootPath: scanSummary.rootPath,
+                filePaths: pythonFiles,
+                toolchain: pythonToolchain,
+                extensionPath,
+                timeoutMs,
+                signal: controller.signal,
+              });
+
+              parts.push(
+                normalizePythonStaticAnalysis({
+                  rootPath: scanSummary.rootPath,
+                  raw: rawPy,
+                  durationMs: Date.now() - startTime,
+                  cyclomaticThreshold,
+                })
               );
             }
-            logger.warn('Python 3 interpreter not found; skipping Python files and analyzing C++ files.');
-          } else {
+          }
+
+          if (cppFiles.length > 0) {
+            if (controller.signal.aborted) {
+              throw new Error('Static analysis was cancelled.');
+            }
+            progress.report({ message: 'Checking C++ toolchain (Clang / clang-tidy)...' });
+            cppToolchain = await detectCppToolchain({
+              rootPath: scanSummary.rootPath,
+              configuredCompilerPath: configuredCppCompiler,
+              configuredClangTidyPath: configuredClangTidy,
+              configuredGoogleBenchmarkPath: configuredGoogleBenchmark,
+              timeoutMs,
+              untrustedWorkspace,
+            });
             logger.info(
-              `Using Python ${pythonToolchain.python.version} (${pythonToolchain.python.executablePath}); ` +
-                `Radon: ${pythonToolchain.radon.available ? `v${pythonToolchain.radon.version}` : 'not installed'}` +
-                (pythonToolchain.radon.reason ? ` (${pythonToolchain.radon.reason})` : '')
+              `C++ toolchain — Compiler: ${cppToolchain.compiler ? `${cppToolchain.compiler.kind} ${cppToolchain.compiler.version}` : 'none'}, ` +
+                `Clang AST: ${cppToolchain.clangAst.available ? 'yes' : 'fallback'}, ` +
+                `clang-tidy: ${cppToolchain.clangTidy.available ? 'yes' : 'fallback'}`
             );
 
-            if (!pythonToolchain.radon.available && pythonToolchain.radon.installHint) {
-              logger.warn(`Radon missing: ${pythonToolchain.radon.installHint}`);
-              vscode.window.showWarningMessage(
-                `CostLens: Radon is not installed (${pythonToolchain.radon.installHint}). Continuing with AST static analysis.`
-              );
-            }
-
-            progress.report({ message: `Analyzing ${pythonFiles.length} Python file(s)...` });
-            const rawPy = await runPythonStaticAnalyzers({
+            progress.report({ message: `Analyzing ${cppFiles.length} C++ file(s)...` });
+            const rawCpp = await runCppStaticAnalyzers({
               rootPath: scanSummary.rootPath,
-              filePaths: pythonFiles,
-              toolchain: pythonToolchain,
-              extensionPath,
+              filePaths: cppFiles,
+              toolchain: cppToolchain,
               timeoutMs,
+              signal: controller.signal,
             });
 
             parts.push(
-              normalizePythonStaticAnalysis({
+              normalizeCppStaticAnalysis({
                 rootPath: scanSummary.rootPath,
-                raw: rawPy,
+                raw: rawCpp,
                 durationMs: Date.now() - startTime,
                 cyclomaticThreshold,
               })
             );
           }
-        }
 
-        if (cppFiles.length > 0) {
-          progress.report({ message: 'Checking C++ toolchain (Clang / clang-tidy)...' });
-          cppToolchain = await detectCppToolchain({
+          const merged = mergeStaticAnalyses(parts, Date.now() - startTime);
+          const enrichedFindings = generateOptimizationSuggestions(merged.findings, {
             rootPath: scanSummary.rootPath,
-            configuredCompilerPath: configuredCppCompiler,
-            configuredClangTidyPath: configuredClangTidy,
-            configuredGoogleBenchmarkPath: configuredGoogleBenchmark,
-            timeoutMs,
           });
-          logger.info(
-            `C++ toolchain — Compiler: ${cppToolchain.compiler ? `${cppToolchain.compiler.kind} ${cppToolchain.compiler.version}` : 'none'}, ` +
-              `Clang AST: ${cppToolchain.clangAst.available ? 'yes' : 'fallback'}, ` +
-              `clang-tidy: ${cppToolchain.clangTidy.available ? 'yes' : 'fallback'}`
-          );
+          merged.findings = enrichedFindings;
+          merged.summary.optimizationOpportunitiesCount = enrichedFindings.filter((f) =>
+            Boolean(f.optimization)
+          ).length;
 
-          progress.report({ message: `Analyzing ${cppFiles.length} C++ file(s)...` });
-          const rawCpp = await runCppStaticAnalyzers({
-            rootPath: scanSummary.rootPath,
-            filePaths: cppFiles,
-            toolchain: cppToolchain,
-            timeoutMs,
-          });
-
-          parts.push(
-            normalizeCppStaticAnalysis({
-              rootPath: scanSummary.rootPath,
-              raw: rawCpp,
-              durationMs: Date.now() - startTime,
-              cyclomaticThreshold,
-            })
-          );
+          return { pythonToolchain, cppToolchain, normalized: merged };
+        } finally {
+          cancelDisp.dispose();
         }
-
-        const merged = mergeStaticAnalyses(parts, Date.now() - startTime);
-        const enrichedFindings = generateOptimizationSuggestions(merged.findings, {
-          rootPath: scanSummary.rootPath,
-        });
-        merged.findings = enrichedFindings;
-        merged.summary.optimizationOpportunitiesCount = enrichedFindings.filter((f) =>
-          Boolean(f.optimization)
-        ).length;
-
-        return { pythonToolchain, cppToolchain, normalized: merged };
       }
     );
 
@@ -180,6 +213,12 @@ export async function runAnalyzeProjectCommand(
     );
     return true;
   } catch (err) {
+    if (controller.signal.aborted) {
+      store.setAnalysisCancelled();
+      logger.warn('Static analysis cancelled by user.');
+      vscode.window.showInformationMessage('CostLens: Static analysis cancelled.');
+      return false;
+    }
     const message = err instanceof Error ? err.message : String(err);
     store.setAnalysisError(message);
     logger.error('Static analysis failed', err);

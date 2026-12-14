@@ -48,6 +48,22 @@ export class WorkspaceStateStore extends EventEmitter {
     return this.state;
   }
 
+  public isOperationInProgress(): string | undefined {
+    if (this.state.scanStatus === 'scanning') {
+      return 'project scan';
+    }
+    if (this.state.analysisStatus === 'analyzing') {
+      return 'static analysis';
+    }
+    if (this.state.profilingStatus === 'running') {
+      return 'runtime profiling run';
+    }
+    if (this.state.benchmarkStatus === 'running') {
+      return 'benchmark verification';
+    }
+    return undefined;
+  }
+
   public setScanning(): void {
     this.state = {
       ...this.state,
@@ -108,6 +124,27 @@ export class WorkspaceStateStore extends EventEmitter {
       ...this.state,
       analysisStatus: 'error',
       lastError: message,
+    };
+    this.emit('change', this.state);
+  }
+
+  public setAnalysisCancelled(): void {
+    this.state = {
+      ...this.state,
+      analysisStatus: this.state.analysisSummary ? 'ready' : 'idle',
+      lastError: undefined,
+    };
+    this.emit('change', this.state);
+  }
+
+  public setToolchains(
+    pythonToolchain: PythonToolchainStatus,
+    cppToolchain: CppToolchainStatus
+  ): void {
+    this.state = {
+      ...this.state,
+      pythonToolchain,
+      cppToolchain,
     };
     this.emit('change', this.state);
   }

@@ -1193,10 +1193,15 @@ export async function runCppStaticAnalyzers(options: {
   filePaths: readonly string[];
   toolchain: CppToolchainStatus;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }): Promise<CppStaticAnalysisRawResult> {
   const timeoutMs = options.timeoutMs ?? 30000;
   const rootPath = path.resolve(options.rootPath);
   const limitations = [...options.toolchain.limitations];
+
+  if (options.signal?.aborted) {
+    throw new Error('C++ static analysis was cancelled.');
+  }
 
   const safeFiles: string[] = [];
   for (const fp of options.filePaths) {
@@ -1225,6 +1230,9 @@ export async function runCppStaticAnalyzers(options: {
   let cLikeHeaders = 0;
 
   for (const filePath of safeFiles) {
+    if (options.signal?.aborted) {
+      throw new Error('C++ static analysis was cancelled.');
+    }
     let sourceText: string;
     try {
       sourceText = await fs.promises.readFile(filePath, 'utf8');
@@ -1262,8 +1270,11 @@ export async function runCppStaticAnalyzers(options: {
         const clangRes = await runProcess(
           options.toolchain.clangAst.command,
           ['-Xclang', '-ast-dump=json', '-fsyntax-only', ...astFlags, filePath],
-          { cwd: rootPath, env: msvcEnv, timeoutMs: Math.min(timeoutMs, 15000) }
+          { cwd: rootPath, env: msvcEnv, timeoutMs: Math.min(timeoutMs, 15000), signal: options.signal }
         );
+        if (options.signal?.aborted) {
+          throw new Error('C++ static analysis was cancelled.');
+        }
         if (clangRes.exitCode === 0 && clangRes.stdout.trim()) {
           const parsedAst = JSON.parse(clangRes.stdout) as ClangAstNode;
           const clangParsed = parseClangAstJson(parsedAst, filePath);
@@ -1298,8 +1309,11 @@ export async function runCppStaticAnalyzers(options: {
         const tidyRes = await runProcess(
           options.toolchain.clangTidy.command,
           tidyArgs,
-          { cwd: rootPath, env: msvcEnv, timeoutMs: Math.min(timeoutMs, 15000) }
+          { cwd: rootPath, env: msvcEnv, timeoutMs: Math.min(timeoutMs, 15000), signal: options.signal }
         );
+        if (options.signal?.aborted) {
+          throw new Error('C++ static analysis was cancelled.');
+        }
         const tidyFindings = parseClangTidyOutput(
           `${tidyRes.stdout}\n${tidyRes.stderr}`,
           rootPath

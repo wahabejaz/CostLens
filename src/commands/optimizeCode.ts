@@ -16,6 +16,7 @@ import {
 } from '../core/pythonRefactor';
 import { detectPythonToolchain, PythonCommandSpec } from '../integrations/toolManager';
 import { runProcess } from '../security/processRunner';
+import { isWorkspaceTrusted } from '../security/workspaceTrust';
 import { Logger } from '../utils/logger';
 import { WorkspaceStateStore } from '../utils/workspaceState';
 import {
@@ -358,7 +359,11 @@ async function resolvePythonSpec(
   if (!rootPath) {
     return undefined;
   }
-  const tc = await detectPythonToolchain({ rootPath, timeoutMs: 5000 });
+  const tc = await detectPythonToolchain({
+    rootPath,
+    timeoutMs: 5000,
+    untrustedWorkspace: !isWorkspaceTrusted(),
+  });
   return tc.python ?? undefined;
 }
 

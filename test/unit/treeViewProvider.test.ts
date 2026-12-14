@@ -142,6 +142,7 @@ const vscodeMock = {
     registerCodeActionsProvider: () => ({ dispose: () => {} }),
   },
   workspace: {
+    isTrusted: true,
     workspaceFolders: [{ name: 'SampleWorkspace', uri: { fsPath: '/sample' } }],
     get textDocuments() {
       return mockOpenDocs;
@@ -217,14 +218,20 @@ const originalLoad = (Module as unknown as { _load: (...args: unknown[]) => unkn
 import {
   formatBenchmarkSummaryToast,
   resolveBenchmarkWorkload,
+  runBenchmarkOptimizationCommand,
 } from '../../src/commands/benchmarkOptimization';
+import { runCheckEnvironmentCommand } from '../../src/commands/checkEnvironment';
 import { runExportReportPdfCommand } from '../../src/commands/generateReport';
 import {
   buildTargetedWorkspaceEdit,
   CostLensCandidateContentProvider,
   runOptimizeFunctionCommand,
 } from '../../src/commands/optimizeCode';
-import { preserveOptimizationStateAcrossProfiling } from '../../src/commands/profileProject';
+import {
+  preserveOptimizationStateAcrossProfiling,
+  runProfileProjectCommand,
+} from '../../src/commands/profileProject';
+import { runScanProjectCommand } from '../../src/commands/scanProject';
 import { generateOptimizationSuggestions } from '../../src/core/optimizationEngine';
 import { activate } from '../../src/extension';
 import { CostLensCodeActionProvider } from '../../src/providers/codeActionProvider';
@@ -387,6 +394,7 @@ describe('VS Code Providers & Extension Activation', () => {
     assert.ok(registeredCommands.has('costlens.benchmarkOptimization'));
     assert.ok(registeredCommands.has('costlens.generateComparisonReport'));
     assert.ok(registeredCommands.has('costlens.exportReportPdf'));
+    assert.ok(registeredCommands.has('costlens.checkEnvironment'));
     assert.ok(registeredCommands.has('costlens.refreshDashboard'));
     assert.ok(registeredCommands.has('costlens.clearResults'));
     assert.ok(registeredCommands.has('costlens.openSettings'));
@@ -1204,6 +1212,45 @@ describe('VS Code Providers & Extension Activation', () => {
       errorMessagesShown = [];
       vscodeMock.window.showSaveDialog = () => Promise.resolve(nextSaveDialogUri);
       await fs.promises.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('wires Check Environment command and blocks profiling/benchmarking in Restricted Mode & concurrent runs', async () => {
+    const store = new WorkspaceStateStore();
+    const dashboard = new DashboardTreeProvider(store);
+    const silentLogger = { info: () => {}, warn: () => {}, error: () => {} };
+
+    const actionsGroup = dashboard.getChildren().find((i) => i.label === 'Actions');
+    const actionItems = dashboard.getChildren(actionsGroup);
+    assert.ok(
+      actionItems.some((i) => i.command?.command === 'costlens.checkEnvironment'),
+      'Dashboard Actions should include Check Environment & Dependencies'
+    );
+
+    const depReport = await runCheckEnvironmentCommand(store, silentLogger);
+    assert.ok(depReport.items.some((i) => i.id === 'python-interpreter' && i.category === 'required'));
+
+    // Concurrency guard prevents overlapping scan while an operation is active
+    store.setAnalyzing();
+    await runScanProjectCommand(store, silentLogger);
+    assert.strictEqual(store.getSnapshot().scanStatus, 'idle');
+    store.clear();
+
+    // Restricted mode blocks runtime execution commands safely
+    warningMessagesShown = [];
+    vscodeMock.workspace.isTrusted = false;
+    try {
+      const profileBlocked = await runProfileProjectCommand(store, silentLogger, '/ext');
+      const benchBlocked = await runBenchmarkOptimizationCommand(store, silentLogger, '/ext');
+      assert.strictEqual(profileBlocked, false);
+      assert.strictEqual(benchBlocked, false);
+      assert.ok(
+        warningMessagesShown.some((w) => w.includes('Restricted Mode')),
+        'Restricted Mode should emit a clear warning explaining blocked execution'
+      );
+    } finally {
+      vscodeMock.workspace.isTrusted = true;
+      warningMessagesShown = [];
     }
   });
 });

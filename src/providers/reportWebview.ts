@@ -105,6 +105,7 @@ function openReportWebviewPanel(options: {
     {
       enableScripts: true,
       retainContextWhenHidden: true,
+      localResourceRoots: [],
     }
   );
 

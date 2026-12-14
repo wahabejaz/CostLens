@@ -12,6 +12,7 @@ import { CostFinding, ScannedFileInfo } from '../core/findings';
 import { rankOptimizationFindings } from '../core/optimizationEngine';
 import { CppToolchainStatus, detectCppToolchain, detectPythonToolchain } from '../integrations/toolManager';
 import { resolveSafePath } from '../security/pathValidator';
+import { requireTrustedWorkspace } from '../security/workspaceTrust';
 import { parseCliArgs } from '../utils/cliArgs';
 import { Logger } from '../utils/logger';
 import { WorkspaceStateStore } from '../utils/workspaceState';
@@ -291,6 +292,18 @@ export async function executeBenchmarkForFinding(
   finding: CostFinding,
   workload: BenchmarkWorkloadSelection
 ): Promise<PythonBenchmarkResult | undefined> {
+  const activeOp = store.isOperationInProgress();
+  if (activeOp) {
+    vscode.window.showInformationMessage(
+      `CostLens: A ${activeOp} is already running. Please wait for it to finish or cancel it first.`
+    );
+    return undefined;
+  }
+
+  if (!(await requireTrustedWorkspace('Optimization verification and benchmarking', logger))) {
+    return undefined;
+  }
+
   const snapshot = store.getSnapshot();
   const rootPath = snapshot.scanSummary?.rootPath;
   if (!rootPath) {
@@ -405,6 +418,18 @@ export async function runBenchmarkOptimizationCommand(
   extensionPath: string,
   arg?: unknown
 ): Promise<boolean> {
+  const activeOp = store.isOperationInProgress();
+  if (activeOp) {
+    vscode.window.showInformationMessage(
+      `CostLens: A ${activeOp} is already running. Please wait for it to finish or cancel it first.`
+    );
+    return false;
+  }
+
+  if (!(await requireTrustedWorkspace('Optimization verification and benchmarking', logger))) {
+    return false;
+  }
+
   if (!store.getSnapshot().analysisSummary) {
     const analyzed = await runAnalyzeProjectCommand(store, logger, extensionPath);
     if (!analyzed) {

@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { runAnalyzeProjectCommand } from './commands/analyzeProject';
 import { runBenchmarkOptimizationCommand } from './commands/benchmarkOptimization';
+import { runCheckEnvironmentCommand } from './commands/checkEnvironment';
 import {
   runExportReportPdfCommand,
   runGenerateComparisonReportCommand,
@@ -144,6 +145,11 @@ export function activate(context: vscode.ExtensionContext): void {
     () => runExportReportPdfCommand(store, logger, context.extensionPath)
   );
 
+  const checkEnvCmd = vscode.commands.registerCommand(
+    'costlens.checkEnvironment',
+    () => runCheckEnvironmentCommand(store, logger)
+  );
+
   const refreshCmd = vscode.commands.registerCommand('costlens.refreshDashboard', () => {
     dashboardProvider.refresh();
     findingsProvider.refresh();
@@ -205,6 +211,7 @@ export function activate(context: vscode.ExtensionContext): void {
     benchmarkCmd,
     comparisonReportCmd,
     exportPdfCmd,
+    checkEnvCmd,
     refreshCmd,
     clearCmd,
     openSettingsCmd,

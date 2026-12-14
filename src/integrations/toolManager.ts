@@ -20,10 +20,17 @@ export interface ToolProbeStatus {
   reason?: string;
 }
 
+export interface MisconfiguredToolNotice {
+  settingKey: string;
+  configuredValue: string;
+  reason: string;
+}
+
 export interface PythonToolchainStatus {
   python: PythonCommandSpec | null;
   radon: ToolProbeStatus;
   scalene: ToolProbeStatus;
+  misconfiguredTools?: MisconfiguredToolNotice[];
   limitations: string[];
 }
 
@@ -142,18 +149,32 @@ export async function detectPythonToolchain(options: {
   rootPath: string;
   configuredPythonPath?: string;
   timeoutMs?: number;
+  untrustedWorkspace?: boolean;
 }): Promise<PythonToolchainStatus> {
   const timeoutMs = options.timeoutMs ?? 15000;
   const limitations: string[] = [];
+  const misconfiguredTools: MisconfiguredToolNotice[] = [];
   const rawCandidates: Array<{ command: string; prefixArgs: string[] }> = [];
+  const trimmedConfiguredPython = options.configuredPythonPath?.trim() ?? '';
 
-  if (options.configuredPythonPath && options.configuredPythonPath.trim().length > 0) {
-    rawCandidates.push({ command: options.configuredPythonPath.trim(), prefixArgs: [] });
-  }
+  if (options.untrustedWorkspace) {
+    if (trimmedConfiguredPython.length > 0) {
+      limitations.push(
+        'Restricted Mode: ignoring configured `costlens.pythonPath` to avoid executing untrusted binaries.'
+      );
+    }
+    limitations.push(
+      'Restricted Mode: skipping workspace `.venv`/`venv`/`env` Python interpreters; probing system Python for read-only AST analysis.'
+    );
+  } else {
+    if (trimmedConfiguredPython.length > 0) {
+      rawCandidates.push({ command: trimmedConfiguredPython, prefixArgs: [] });
+    }
 
-  for (const venvPython of getLocalVenvCandidates(options.rootPath)) {
-    if (fs.existsSync(venvPython)) {
-      rawCandidates.push({ command: venvPython, prefixArgs: [] });
+    for (const venvPython of getLocalVenvCandidates(options.rootPath)) {
+      if (fs.existsSync(venvPython)) {
+        rawCandidates.push({ command: venvPython, prefixArgs: [] });
+      }
     }
   }
 
@@ -181,6 +202,20 @@ export async function detectPythonToolchain(options: {
       primaryCandidateIndex = i;
       break;
     }
+    if (
+      i === 0 &&
+      !options.untrustedWorkspace &&
+      trimmedConfiguredPython.length > 0 &&
+      candidates[i].command === trimmedConfiguredPython
+    ) {
+      const msg = `Configured \`costlens.pythonPath\` ("${trimmedConfiguredPython}") is missing or not a runnable Python 3 interpreter.`;
+      misconfiguredTools.push({
+        settingKey: 'costlens.pythonPath',
+        configuredValue: trimmedConfiguredPython,
+        reason: msg,
+      });
+      limitations.push(msg);
+    }
   }
 
   if (!primaryProbe) {
@@ -197,6 +232,7 @@ export async function detectPythonToolchain(options: {
         installHint: 'Install Python 3.10+ and run: pip install scalene',
         reason: 'Python interpreter unavailable.',
       },
+      ...(misconfiguredTools.length > 0 ? { misconfiguredTools } : {}),
       limitations,
     };
   }
@@ -297,6 +333,7 @@ export async function detectPythonToolchain(options: {
     python,
     radon: radonStatus,
     scalene: scaleneStatus,
+    ...(misconfiguredTools.length > 0 ? { misconfiguredTools } : {}),
     limitations,
   };
 }
@@ -330,6 +367,7 @@ export interface CppToolchainStatus {
   googleBenchmark: CppToolStatus;
   compileCommandsPath?: string;
   cmakeToolchainFile?: string;
+  misconfiguredTools?: MisconfiguredToolNotice[];
   limitations: string[];
 }
 
@@ -602,12 +640,43 @@ export async function detectCppToolchain(options: {
   configuredClangTidyPath?: string;
   configuredGoogleBenchmarkPath?: string;
   timeoutMs?: number;
+  untrustedWorkspace?: boolean;
 }): Promise<CppToolchainStatus> {
   const timeoutMs = options.timeoutMs ?? 15000;
   const limitations: string[] = [];
+  const misconfiguredTools: MisconfiguredToolNotice[] = [];
+
+  if (options.untrustedWorkspace) {
+    limitations.push(
+      'Restricted Mode: external C++ compiler, clang-tidy, Google Benchmark, and compile_commands.json execution skipped; built-in structural C++ analysis ran safely.'
+    );
+    return {
+      compiler: null,
+      clangAst: {
+        available: false,
+        reason: 'Skipped in Restricted Mode; structural C++ analyzer used instead.',
+      },
+      clangTidy: {
+        available: false,
+        reason: 'Skipped in Restricted Mode; structural C++ analyzer used instead.',
+      },
+      callgrind: {
+        available: false,
+        reason: 'Runtime profiling requires a trusted workspace.',
+      },
+      googleBenchmark: {
+        available: false,
+        reason: 'Benchmarking requires a trusted workspace.',
+      },
+      limitations,
+    };
+  }
 
   let compiler: CppCompilerSpec | null = null;
-  for (const cand of getCompilerPathCandidates(options.configuredCompilerPath)) {
+  const trimmedConfiguredCompiler = options.configuredCompilerPath?.trim() ?? '';
+  const compilerCandidates = getCompilerPathCandidates(options.configuredCompilerPath);
+  for (let i = 0; i < compilerCandidates.length; i++) {
+    const cand = compilerCandidates[i];
     const probeArgs = cand.kind === 'cl' ? [] : ['--version'];
     const probe = await probeBinaryVersion(cand.command, probeArgs, timeoutMs);
     if (probe.ok) {
@@ -618,6 +687,15 @@ export async function detectCppToolchain(options: {
         version: extractVersionString(probe.output),
       };
       break;
+    }
+    if (i === 0 && trimmedConfiguredCompiler.length > 0 && cand.command === trimmedConfiguredCompiler) {
+      const msg = `Configured \`costlens.cppCompilerPath\` ("${trimmedConfiguredCompiler}") could not be executed or verified.`;
+      misconfiguredTools.push({
+        settingKey: 'costlens.cppCompilerPath',
+        configuredValue: trimmedConfiguredCompiler,
+        reason: msg,
+      });
+      limitations.push(msg);
     }
   }
 
@@ -651,8 +729,9 @@ export async function detectCppToolchain(options: {
   }
 
   const vsBins = discoverVisualStudioBinaries();
+  const trimmedConfiguredTidy = options.configuredClangTidyPath?.trim() ?? '';
   const tidyCmdCandidates = [
-    ...(options.configuredClangTidyPath?.trim() ? [options.configuredClangTidyPath.trim()] : []),
+    ...(trimmedConfiguredTidy ? [trimmedConfiguredTidy] : []),
     'clang-tidy',
     ...(isWindows() && fs.existsSync('C:\\Program Files\\LLVM\\bin\\clang-tidy.exe')
       ? ['C:\\Program Files\\LLVM\\bin\\clang-tidy.exe']
@@ -668,7 +747,9 @@ export async function detectCppToolchain(options: {
     reason: 'clang-tidy not detected; built-in C++ performance linter rules will run instead.',
   };
 
-  for (const cmd of Array.from(new Set(tidyCmdCandidates))) {
+  const dedupedTidy = Array.from(new Set(tidyCmdCandidates));
+  for (let i = 0; i < dedupedTidy.length; i++) {
+    const cmd = dedupedTidy[i];
     const probe = await probeBinaryVersion(cmd, ['--version'], timeoutMs);
     if (probe.ok) {
       clangTidy = {
@@ -677,6 +758,15 @@ export async function detectCppToolchain(options: {
         version: extractVersionString(probe.output),
       };
       break;
+    }
+    if (i === 0 && trimmedConfiguredTidy.length > 0 && cmd === trimmedConfiguredTidy) {
+      const msg = `Configured \`costlens.clangTidyPath\` ("${trimmedConfiguredTidy}") could not be executed.`;
+      misconfiguredTools.push({
+        settingKey: 'costlens.clangTidyPath',
+        configuredValue: trimmedConfiguredTidy,
+        reason: msg,
+      });
+      limitations.push(msg);
     }
   }
 
@@ -798,6 +888,20 @@ export async function detectCppToolchain(options: {
     );
   }
 
+  const trimmedGb = options.configuredGoogleBenchmarkPath?.trim() ?? '';
+  if (trimmedGb && !gbenchInstall.found) {
+    const expectedHeader = path.join(trimmedGb, 'include', 'benchmark', 'benchmark.h');
+    if (!fs.existsSync(expectedHeader)) {
+      const msg = `Configured \`costlens.googleBenchmarkPath\` ("${trimmedGb}") does not contain include/benchmark/benchmark.h.`;
+      misconfiguredTools.push({
+        settingKey: 'costlens.googleBenchmarkPath',
+        configuredValue: trimmedGb,
+        reason: msg,
+      });
+      limitations.push(msg);
+    }
+  }
+
   return {
     compiler,
     clangAst,
@@ -806,6 +910,232 @@ export async function detectCppToolchain(options: {
     googleBenchmark,
     compileCommandsPath,
     cmakeToolchainFile: gbenchInstall.cmakeToolchainFile,
+    ...(misconfiguredTools.length > 0 ? { misconfiguredTools } : {}),
     limitations,
+  };
+}
+
+export type DependencyCategory = 'required' | 'optional' | 'unsupported' | 'misconfigured';
+export type DependencyStatus = 'available' | 'missing' | 'misconfigured' | 'unsupported' | 'restricted';
+
+export interface DependencyHealthItem {
+  id: string;
+  name: string;
+  category: DependencyCategory;
+  status: DependencyStatus;
+  version?: string;
+  detail: string;
+  installHint?: string;
+  settingKey?: string;
+}
+
+export interface DependencyHealthReport {
+  checkedAt: string;
+  platform: NodeJS.Platform;
+  trustedWorkspace: boolean;
+  items: DependencyHealthItem[];
+  counts: Record<DependencyCategory, number>;
+  hasActionableIssues: boolean;
+}
+
+/**
+ * Classifies CostLens toolchains and external settings into Required, Optional,
+ * Misconfigured, and Platform-Unsupported dependencies for user diagnostics.
+ */
+export function buildDependencyHealthReport(options: {
+  pythonToolchain: PythonToolchainStatus;
+  cppToolchain: CppToolchainStatus;
+  pdfRenderer?: { displayName: string; command: string } | null;
+  trustedWorkspace: boolean;
+  platform?: NodeJS.Platform;
+}): DependencyHealthReport {
+  const plat = options.platform ?? process.platform;
+  const items: DependencyHealthItem[] = [];
+
+  for (const mis of options.pythonToolchain.misconfiguredTools ?? []) {
+    items.push({
+      id: `misconfigured-${mis.settingKey}`,
+      name: `Misconfigured Setting: ${mis.settingKey}`,
+      category: 'misconfigured',
+      status: 'misconfigured',
+      detail: mis.reason,
+      settingKey: mis.settingKey,
+      installHint: `Update ${mis.settingKey} in VS Code Settings or clear it to use auto-discovery.`,
+    });
+  }
+
+  for (const mis of options.cppToolchain.misconfiguredTools ?? []) {
+    items.push({
+      id: `misconfigured-${mis.settingKey}`,
+      name: `Misconfigured Setting: ${mis.settingKey}`,
+      category: 'misconfigured',
+      status: 'misconfigured',
+      detail: mis.reason,
+      settingKey: mis.settingKey,
+      installHint: `Update ${mis.settingKey} in VS Code Settings or clear it to use auto-discovery.`,
+    });
+  }
+
+  // Required (for Python analysis/profiling)
+  const py = options.pythonToolchain.python;
+  items.push({
+    id: 'python-interpreter',
+    name: 'Python 3 Interpreter',
+    category: 'required',
+    status: py ? 'available' : 'missing',
+    version: py?.version,
+    detail: py
+      ? `Resolved ${py.executablePath} (Python ${py.version})`
+      : 'Python 3 interpreter not detected on PATH or configured costlens.pythonPath.',
+    settingKey: 'costlens.pythonPath',
+    installHint: py ? undefined : 'Install Python 3.10+ (https://www.python.org) or set costlens.pythonPath.',
+  });
+
+  // Optional Python tools
+  items.push({
+    id: 'radon',
+    name: 'Radon (Cyclomatic & Halstead Metrics)',
+    category: 'optional',
+    status: options.pythonToolchain.radon.available ? 'available' : 'missing',
+    version: options.pythonToolchain.radon.version,
+    detail: options.pythonToolchain.radon.available
+      ? `Radon v${options.pythonToolchain.radon.version ?? 'unknown'}${options.pythonToolchain.radon.reason ? ` (${options.pythonToolchain.radon.reason})` : ''}`
+      : options.pythonToolchain.radon.reason ?? 'Not installed; AST pattern analysis still runs.',
+    installHint: options.pythonToolchain.radon.installHint ?? 'pip install radon',
+  });
+
+  items.push({
+    id: 'scalene',
+    name: 'Scalene (Optional Python Profiler)',
+    category: 'optional',
+    status: !options.trustedWorkspace
+      ? 'restricted'
+      : options.pythonToolchain.scalene.available
+        ? 'available'
+        : 'missing',
+    version: options.pythonToolchain.scalene.version,
+    detail: !options.trustedWorkspace
+      ? 'Runtime profiling disabled in Restricted Mode.'
+      : options.pythonToolchain.scalene.available
+        ? `Scalene v${options.pythonToolchain.scalene.version ?? 'unknown'} (${options.pythonToolchain.scalene.reason ?? 'ready'})`
+        : options.pythonToolchain.scalene.reason ?? 'Not installed; stdlib cProfile + tracemalloc + timeit runs automatically.',
+    installHint: options.pythonToolchain.scalene.installHint ?? 'pip install scalene',
+  });
+
+  // Optional C++ tools
+  const comp = options.cppToolchain.compiler;
+  items.push({
+    id: 'cpp-compiler',
+    name: 'C++ Compiler (g++ / clang++ / MSVC cl.exe)',
+    category: 'optional',
+    status: !options.trustedWorkspace ? 'restricted' : comp ? 'available' : 'missing',
+    version: comp?.version,
+    detail: !options.trustedWorkspace
+      ? 'External C++ compiler execution disabled in Restricted Mode; structural analysis remains active.'
+      : comp
+        ? `${comp.kind} v${comp.version} (${comp.displayPath})`
+        : 'Not detected; deterministic C++ structural analyzer works without a compiler, while C++ profiling/benchmarking need one.',
+    settingKey: 'costlens.cppCompilerPath',
+    installHint: comp
+      ? undefined
+      : plat === 'win32'
+        ? 'Install Visual Studio C++ Build Tools, LLVM/Clang (winget install LLVM.LLVM), or MSYS2 g++.'
+        : 'Install g++ or clang++.',
+  });
+
+  items.push({
+    id: 'clang-ast-tidy',
+    name: 'Clang AST & clang-tidy',
+    category: 'optional',
+    status: !options.trustedWorkspace
+      ? 'restricted'
+      : options.cppToolchain.clangAst.available || options.cppToolchain.clangTidy.available
+        ? 'available'
+        : 'missing',
+    version: options.cppToolchain.clangAst.version ?? options.cppToolchain.clangTidy.version,
+    detail: !options.trustedWorkspace
+      ? 'External Clang execution disabled in Restricted Mode.'
+      : `Clang AST: ${options.cppToolchain.clangAst.available ? `v${options.cppToolchain.clangAst.version}` : 'fallback structural'}; clang-tidy: ${options.cppToolchain.clangTidy.available ? `v${options.cppToolchain.clangTidy.version}` : 'fallback rules'}`,
+    settingKey: 'costlens.clangTidyPath',
+    installHint: options.cppToolchain.clangTidy.installHint ?? options.cppToolchain.clangAst.installHint,
+  });
+
+  items.push({
+    id: 'google-benchmark',
+    name: 'Google Benchmark',
+    category: 'optional',
+    status: !options.trustedWorkspace
+      ? 'restricted'
+      : options.cppToolchain.googleBenchmark.available
+        ? 'available'
+        : 'missing',
+    version: options.cppToolchain.googleBenchmark.version,
+    detail: !options.trustedWorkspace
+      ? 'Benchmarking disabled in Restricted Mode.'
+      : options.cppToolchain.googleBenchmark.available
+        ? `Detected at ${options.cppToolchain.googleBenchmark.command ?? 'system prefix'}`
+        : options.cppToolchain.googleBenchmark.reason ?? 'Not detected; CostLens uses its <chrono> timing harness.',
+    settingKey: 'costlens.googleBenchmarkPath',
+    installHint: options.cppToolchain.googleBenchmark.installHint,
+  });
+
+  // Unsupported / Platform-specific
+  const cg = options.cppToolchain.callgrind;
+  items.push({
+    id: 'callgrind',
+    name: 'Valgrind Callgrind',
+    category: plat === 'win32' && !cg.available ? 'unsupported' : 'optional',
+    status: !options.trustedWorkspace
+      ? 'restricted'
+      : cg.available
+        ? 'available'
+        : plat === 'win32'
+          ? 'unsupported'
+          : 'missing',
+    version: cg.version,
+    detail: cg.available
+      ? `Available${cg.useWsl ? ' via WSL' : ''} (v${cg.version ?? 'unknown'})`
+      : cg.reason ?? 'Native Valgrind is Linux-only; Windows uses WSL Callgrind when installed or <chrono> timing fallback.',
+    installHint: cg.installHint,
+  });
+
+  if (options.pdfRenderer !== undefined) {
+    items.push({
+      id: 'pdf-renderer',
+      name: 'Headless PDF Exporter (Edge / Chrome / WeasyPrint)',
+      category: 'optional',
+      status: options.pdfRenderer ? 'available' : 'missing',
+      detail: options.pdfRenderer
+        ? `Using ${options.pdfRenderer.displayName}`
+        : 'No headless browser or WeasyPrint detected; HTML export with print CSS remains available.',
+      installHint: options.pdfRenderer
+        ? undefined
+        : 'Install Microsoft Edge / Google Chrome or pip install weasyprint.',
+    });
+  }
+
+  const counts: Record<DependencyCategory, number> = {
+    required: 0,
+    optional: 0,
+    unsupported: 0,
+    misconfigured: 0,
+  };
+  for (const item of items) {
+    counts[item.category]++;
+  }
+
+  const hasActionableIssues = items.some(
+    (item) =>
+      item.category === 'misconfigured' ||
+      (item.category === 'required' && item.status === 'missing')
+  );
+
+  return {
+    checkedAt: new Date().toISOString(),
+    platform: plat,
+    trustedWorkspace: options.trustedWorkspace,
+    items,
+    counts,
+    hasActionableIssues,
   };
 }

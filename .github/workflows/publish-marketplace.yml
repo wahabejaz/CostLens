@@ -1,0 +1,58 @@
+name: Publish CostLens to VS Code Marketplace
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_publish:
+        description: 'Type PUBLISH to confirm publishing CostLens to Visual Studio Code Marketplace'
+        required: true
+        default: 'DRY_RUN'
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  publish-marketplace:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install optional Python test tools
+        run: python -m pip install radon pytest
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Compile and run unit tests
+        run: |
+          npm run compile
+          npm run test:unit
+
+      - name: Package Windows x64 VSIX
+        shell: pwsh
+        run: |
+          npx vsce ls
+          npx vsce package --target win32-x64 --no-dependencies -o costlens-win32-x64.vsix
+
+      - name: Dry-run notice when publish not confirmed
+        if: ${{ github.event.inputs.confirm_publish != 'PUBLISH' }}
+        run: |
+          echo "confirm_publish was '${{ github.event.inputs.confirm_publish }}' != 'PUBLISH'. Packaged VSIX verified without publishing."
+
+      - name: Publish VSIX via VS Code Marketplace OIDC Trusted Publishing
+        if: ${{ github.event.inputs.confirm_publish == 'PUBLISH' }}
+        run: npx vsce publish --oidc -i costlens-win32-x64.vsix --skip-duplicate

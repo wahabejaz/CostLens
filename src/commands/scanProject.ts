@@ -33,6 +33,14 @@ export async function runScanProjectCommand(
   store: WorkspaceStateStore,
   logger: Logger
 ): Promise<void> {
+  const activeOp = store.isOperationInProgress();
+  if (activeOp) {
+    vscode.window.showInformationMessage(
+      `CostLens: A ${activeOp} is already running. Please wait for it to finish or cancel it first.`
+    );
+    return;
+  }
+
   const folder = await selectWorkspaceFolder();
   if (!folder) {
     return;

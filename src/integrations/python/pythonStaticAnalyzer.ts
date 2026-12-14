@@ -109,12 +109,14 @@ async function runPythonJsonScript<T>(
   python: PythonCommandSpec,
   scriptPath: string,
   payload: unknown,
-  timeoutMs: number
+  timeoutMs: number,
+  signal?: AbortSignal
 ): Promise<T> {
   const res = await runProcess(python.command, [...python.prefixArgs, scriptPath], {
     timeoutMs,
     stdinData: JSON.stringify(payload),
     maxOutputBytes: 16 * 1024 * 1024,
+    signal,
   });
 
   if (res.timedOut) {
@@ -146,10 +148,14 @@ export async function runPythonStaticAnalyzers(options: {
   toolchain: PythonToolchainStatus;
   extensionPath?: string;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }): Promise<PythonStaticAnalysisRawResult> {
   const python = options.toolchain.python;
   if (!python) {
     throw new Error('Python interpreter is not available.');
+  }
+  if (options.signal?.aborted) {
+    throw new Error('Python static analysis was cancelled.');
   }
 
   const safeFiles = options.filePaths.filter((fp) => isPathInsideRoot(options.rootPath, fp));
@@ -171,7 +177,8 @@ export async function runPythonStaticAnalyzers(options: {
     python,
     astScript,
     { files: safeFiles },
-    timeoutMs
+    timeoutMs,
+    options.signal
   );
 
   if (astPayload.error) {
@@ -187,13 +194,16 @@ export async function runPythonStaticAnalyzers(options: {
 
   let radonResults: RawRadonFileResult[] = [];
   if (options.toolchain.radon.available) {
+    if (options.signal?.aborted) {
+      throw new Error('Python static analysis was cancelled.');
+    }
     const radonScript = path.join(scriptsDir, 'radon_adapter.py');
     const radonPython = options.toolchain.radon.python ?? python;
     const radonPayload = await runPythonJsonScript<{
       available: boolean;
       error: string | null;
       results: RawRadonFileResult[];
-    }>(radonPython, radonScript, { files: safeFiles }, timeoutMs);
+    }>(radonPython, radonScript, { files: safeFiles }, timeoutMs, options.signal);
 
     if (!radonPayload.available) {
       limitations.push(radonPayload.error ?? 'Radon unavailable during execution.');

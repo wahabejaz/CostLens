@@ -1,3 +1,4 @@
+import * as crypto from 'crypto';
 import { CostFinding } from '../core/findings';
 import {
   OptimizationComparisonReport,
@@ -98,6 +99,15 @@ function renderFindingRows(findings: CostFinding[]): string {
     .join('\n');
 }
 
+function generateCspNonce(): string {
+  return crypto.randomBytes(16).toString('hex');
+}
+
+function buildReportCspMeta(nonce?: string): string {
+  const scriptSrc = nonce ? ` script-src 'nonce-${nonce}';` : '';
+  return `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';${scriptSrc} img-src data:; base-uri 'none'; form-action 'none';" />`;
+}
+
 function renderExportBar(includeExportButton?: boolean): string {
   if (!includeExportButton) {
     return '';
@@ -108,11 +118,12 @@ function renderExportBar(includeExportButton?: boolean): string {
   </div>`;
 }
 
-function renderExportScript(includeExportButton?: boolean): string {
+function renderExportScript(includeExportButton?: boolean, nonce?: string): string {
   if (!includeExportButton) {
     return '';
   }
-  return `<script>
+  const nonceAttr = nonce ? ` nonce="${nonce}"` : '';
+  return `<script${nonceAttr}>
     const vscode = acquireVsCodeApi();
     document.getElementById('exportHtmlBtn')?.addEventListener('click', () => {
       vscode.postMessage({ command: 'exportHtml' });
@@ -182,12 +193,14 @@ export function renderPreExecutionReportHtml(
       : '';
 
   const exportBar = renderExportBar(options?.includeExportButton);
+  const cspNonce = options?.includeExportButton ? generateCspNonce() : undefined;
 
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  ${buildReportCspMeta(cspNonce)}
   <title>CostLens Pre-Execution Cost Report — ${escapeHtml(report.project.name)}</title>
   <style>
     :root {
@@ -292,7 +305,7 @@ export function renderPreExecutionReportHtml(
     <ul>${limitationsHtml}</ul>
   </section>
 
-  ${renderExportScript(options?.includeExportButton)}
+  ${renderExportScript(options?.includeExportButton, cspNonce)}
 </body>
 </html>`;
 }
@@ -385,12 +398,14 @@ export function renderPostExecutionReportHtml(
       : '<li class="muted">No additional limitations recorded.</li>';
 
   const exportBar = renderExportBar(options?.includeExportButton);
+  const cspNonceB = options?.includeExportButton ? generateCspNonce() : undefined;
 
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  ${buildReportCspMeta(cspNonceB)}
   <title>CostLens Post-Execution Cost Report — ${escapeHtml(report.project.name)}</title>
   <style>
     :root {
@@ -514,7 +529,7 @@ export function renderPostExecutionReportHtml(
     <ul>${limitationsHtml}</ul>
   </section>
 
-  ${renderExportScript(options?.includeExportButton)}
+  ${renderExportScript(options?.includeExportButton, cspNonceB)}
 </body>
 </html>`;
 }
@@ -597,12 +612,14 @@ export function renderOptimizationComparisonReportHtml(
       : '<li class="muted">No additional limitations recorded.</li>';
 
   const exportBar = renderExportBar(options?.includeExportButton);
+  const cspNonceC = options?.includeExportButton ? generateCspNonce() : undefined;
 
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  ${buildReportCspMeta(cspNonceC)}
   <title>CostLens Optimization Comparison Report (Report C) — ${escapeHtml(report.project.name)}</title>
   <style>
     :root {
@@ -705,7 +722,7 @@ export function renderOptimizationComparisonReportHtml(
     <ul>${limitationsHtml}</ul>
   </section>
 
-  ${renderExportScript(options?.includeExportButton)}
+  ${renderExportScript(options?.includeExportButton, cspNonceC)}
 </body>
 </html>`;
 }

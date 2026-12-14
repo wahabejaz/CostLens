@@ -370,6 +370,13 @@ export class DashboardTreeProvider implements vscode.TreeDataProvider<DashboardI
               title: 'Export Report as PDF',
             },
           }),
+          new DashboardItem('Check Environment & Dependencies', 'action', vscode.TreeItemCollapsibleState.None, {
+            iconId: 'checklist',
+            command: {
+              command: 'costlens.checkEnvironment',
+              title: 'Check Environment & Dependencies',
+            },
+          }),
           new DashboardItem('Configure Ignore Patterns', 'action', vscode.TreeItemCollapsibleState.None, {
             iconId: 'settings-gear',
             command: {

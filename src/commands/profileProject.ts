@@ -7,6 +7,7 @@ import { runCppRuntimeProfiler } from '../integrations/cpp/cppRuntimeProfiler';
 import { ProfilerMode, runPythonRuntimeProfiler } from '../integrations/python/pythonRuntimeProfiler';
 import { detectCppToolchain, detectPythonToolchain } from '../integrations/toolManager';
 import { resolveSafePath } from '../security/pathValidator';
+import { requireTrustedWorkspace } from '../security/workspaceTrust';
 import { parseCliArgs } from '../utils/cliArgs';
 import { Logger } from '../utils/logger';
 import { WorkspaceStateStore } from '../utils/workspaceState';
@@ -162,6 +163,18 @@ export async function runProfileProjectCommand(
   logger: Logger,
   extensionPath: string
 ): Promise<boolean> {
+  const activeOp = store.isOperationInProgress();
+  if (activeOp) {
+    vscode.window.showInformationMessage(
+      `CostLens: A ${activeOp} is already running. Please wait for it to finish or cancel it first.`
+    );
+    return false;
+  }
+
+  if (!(await requireTrustedWorkspace('Runtime profiling', logger))) {
+    return false;
+  }
+
   if (!store.getSnapshot().scanSummary) {
     await runScanProjectCommand(store, logger);
   }
