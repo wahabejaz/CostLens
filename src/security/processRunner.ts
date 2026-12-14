@@ -1,4 +1,4 @@
-import { spawn } from 'child_process';
+import { ChildProcess, spawn } from 'child_process';
 
 export interface ProcessRunOptions {
   cwd?: string;
@@ -21,6 +21,70 @@ export interface ProcessRunResult {
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 5 * 1024 * 1024; // 5 MiB
+
+/**
+ * Terminates a child process and, on Windows, attempts a recursive process-tree
+ * kill using `taskkill /T /F` (`shell: false`) with safe async error fallback.
+ */
+export function terminateChildProcess(
+  child: Pick<ChildProcess, 'pid' | 'killed' | 'kill'> & { exitCode?: number | null },
+  options?: {
+    platform?: NodeJS.Platform;
+    spawnFn?: typeof spawn;
+  }
+): void {
+  if (child.killed || child.exitCode != null) {
+    return;
+  }
+
+  const platform = options?.platform ?? process.platform;
+  const spawnFn = options?.spawnFn ?? spawn;
+
+  const fallbackKill = () => {
+    if (!child.killed && child.exitCode == null) {
+      try {
+        child.kill();
+      } catch {
+        // Ignore already-exited child
+      }
+    }
+  };
+
+  if (platform === 'win32' && child.pid) {
+    try {
+      const killer = spawnFn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+        shell: false,
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+      killer.on('error', fallbackKill);
+      killer.on('exit', (code) => {
+        if (code !== null && code !== 0) {
+          fallbackKill();
+        }
+      });
+      killer.unref();
+    } catch {
+      fallbackKill();
+    }
+  } else {
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      // Ignore already-exited child
+    }
+  }
+
+  setTimeout(() => {
+    if (!child.killed && child.exitCode == null) {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Ignore already-exited child
+      }
+    }
+  }, 1000).unref();
+}
 
 /**
  * Executes an external command safely without invoking a shell (`shell: false`),
@@ -62,32 +126,7 @@ export function runProcess(
     };
 
     const terminateChild = () => {
-      if (child.killed) {
-        return;
-      }
-      if (process.platform === 'win32' && child.pid) {
-        try {
-          const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
-            shell: false,
-            windowsHide: true,
-            stdio: 'ignore',
-          });
-          killer.unref();
-        } catch {
-          child.kill();
-        }
-      } else {
-        child.kill('SIGTERM');
-      }
-      setTimeout(() => {
-        if (!child.killed) {
-          try {
-            child.kill('SIGKILL');
-          } catch {
-            // Ignore already-exited child
-          }
-        }
-      }, 1000).unref();
+      terminateChildProcess(child);
     };
 
     const onAbort = () => {

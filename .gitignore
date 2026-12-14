@@ -3,6 +3,7 @@ dist/
 out/
 out-test/
 .vscode-test/
+.vscode/settings.json
 *.vsix
 .costlens/
 __pycache__/

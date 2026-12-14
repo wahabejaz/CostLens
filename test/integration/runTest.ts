@@ -79,10 +79,8 @@ async function main() {
     const extensionDevelopmentPath = path.resolve(__dirname, '../../../');
     const extensionTestsPath = path.resolve(__dirname, './suite/index');
     const configuredExe = process.env.VSCODE_EXECUTABLE_PATH?.trim() || undefined;
-    const hasSpaces =
-      extensionDevelopmentPath.includes(' ') || extensionTestsPath.includes(' ');
 
-    if (process.platform === 'win32' && (hasSpaces || configuredExe)) {
+    if (process.platform === 'win32') {
       const localCacheDir = path.join(extensionDevelopmentPath, '.vscode-test');
       const exe =
         configuredExe ||
@@ -103,6 +101,7 @@ async function main() {
     await runTests({
       extensionDevelopmentPath,
       extensionTestsPath,
+      launchArgs: ['--disable-workspace-trust', '--skip-welcome', '--skip-release-notes'],
       ...(configuredExe ? { vscodeExecutablePath: configuredExe } : {}),
     });
   } catch (err) {

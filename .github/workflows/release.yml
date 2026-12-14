@@ -14,6 +14,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
 jobs:
   package-and-release:
     runs-on: windows-latest
@@ -55,11 +59,51 @@ jobs:
           "$hash  $vsixName" | Out-File -FilePath "$vsixName.sha256" -Encoding ascii
           "VSIX_NAME=$vsixName" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
+      - name: Resolve release tag and prevent duplicates
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          if ($env:GITHUB_REF.StartsWith('refs/tags/v')) {
+            $releaseTag = $env:GITHUB_REF_NAME
+          } else {
+            $releaseTag = "$env:INPUT_RELEASE_TAG".Trim()
+          }
+
+          $releaseExists = 'false'
+          if ($releaseTag -ne '') {
+            if ($releaseTag -notmatch '^v\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$') {
+              Write-Error "Invalid release_tag '$releaseTag'. Expected semantic tag starting with 'v' (e.g. v0.1.0)."
+              exit 1
+            }
+            $null = gh release view $releaseTag --json url 2>$null
+            if ($LASTEXITCODE -eq 0) {
+              $releaseExists = 'true'
+              Write-Host "::notice::GitHub Release '$releaseTag' already exists; skipping duplicate release creation."
+            }
+          }
+
+          "RELEASE_TAG=$releaseTag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "RELEASE_EXISTS=$releaseExists" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Upload workflow build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.VSIX_NAME }}
+          path: |
+            ${{ env.VSIX_NAME }}
+            ${{ env.VSIX_NAME }}.sha256
+          retention-days: 14
+
       - name: Publish GitHub Release artifact
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: env.RELEASE_TAG != '' && env.RELEASE_EXISTS != 'true'
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          target_commitish: ${{ github.sha }}
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
             ${{ env.VSIX_NAME }}
             ${{ env.VSIX_NAME }}.sha256

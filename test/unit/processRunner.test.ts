@@ -1,8 +1,9 @@
 import * as assert from 'assert';
+import { EventEmitter } from 'events';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { runProcess } from '../../src/security/processRunner';
+import { runProcess, terminateChildProcess } from '../../src/security/processRunner';
 
 describe('processRunner', () => {
   it('executes a command safely without shell interpolation', async () => {
@@ -78,5 +79,64 @@ describe('processRunner', () => {
     } finally {
       await fs.promises.rm(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('handles async Windows taskkill spawn errors without throwing and falls back to child.kill()', async () => {
+    let fallbackKillCalls = 0;
+    let spawnOptionsChecked = false;
+    const mockChild = {
+      pid: 424242,
+      killed: false,
+      exitCode: null as number | null,
+      kill: () => {
+        fallbackKillCalls++;
+        mockChild.killed = true;
+        return true;
+      },
+    };
+
+    const fakeKiller = new EventEmitter() as EventEmitter & { unref: () => void };
+    fakeKiller.unref = () => {};
+
+    terminateChildProcess(mockChild, {
+      platform: 'win32',
+      spawnFn: ((command: string, args: readonly string[], opts: { shell?: boolean }) => {
+        assert.strictEqual(command, 'taskkill');
+        assert.deepStrictEqual(args, ['/PID', '424242', '/T', '/F']);
+        assert.strictEqual(opts.shell, false);
+        spawnOptionsChecked = true;
+        process.nextTick(() => {
+          fakeKiller.emit('error', new Error('spawn taskkill ENOENT'));
+        });
+        return fakeKiller as unknown as ReturnType<typeof import('child_process').spawn>;
+      }) as typeof import('child_process').spawn,
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+    assert.strictEqual(spawnOptionsChecked, true);
+    assert.strictEqual(fallbackKillCalls, 1);
+  });
+
+  it('handles synchronous Windows taskkill spawn failure and falls back to child.kill()', () => {
+    let fallbackKillCalls = 0;
+    const mockChild = {
+      pid: 515151,
+      killed: false,
+      exitCode: null as number | null,
+      kill: () => {
+        fallbackKillCalls++;
+        mockChild.killed = true;
+        return true;
+      },
+    };
+
+    terminateChildProcess(mockChild, {
+      platform: 'win32',
+      spawnFn: (() => {
+        throw new Error('EPERM spawning taskkill');
+      }) as typeof import('child_process').spawn,
+    });
+
+    assert.strictEqual(fallbackKillCalls, 1);
   });
 });
