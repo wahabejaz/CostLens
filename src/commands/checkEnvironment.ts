@@ -8,6 +8,7 @@ import {
 } from '../integrations/toolManager';
 import { discoverPdfRenderer } from '../reporting/pdfExporter';
 import { isWorkspaceTrusted } from '../security/workspaceTrust';
+import { runProcess } from '../security/processRunner';
 import { Logger } from '../utils/logger';
 import { WorkspaceStateStore } from '../utils/workspaceState';
 
@@ -28,7 +29,8 @@ function formatStatusIcon(status: DependencyHealthItem['status']): string {
 
 export async function runCheckEnvironmentCommand(
   store: WorkspaceStateStore,
-  logger: Logger
+  logger: Logger,
+  runProcessFn: typeof runProcess = runProcess
 ): Promise<DependencyHealthReport> {
   const snapshot = store.getSnapshot();
   const rootPath =
@@ -58,6 +60,7 @@ export async function runCheckEnvironmentCommand(
           configuredPythonPath,
           timeoutMs,
           untrustedWorkspace: !trustedWorkspace,
+          runProcessFn,
         }),
         detectCppToolchain({
           rootPath,
@@ -66,8 +69,9 @@ export async function runCheckEnvironmentCommand(
           configuredGoogleBenchmarkPath: configuredGoogleBenchmark,
           timeoutMs,
           untrustedWorkspace: !trustedWorkspace,
+          runProcessFn,
         }),
-        discoverPdfRenderer(),
+        discoverPdfRenderer(undefined, undefined, runProcessFn),
       ]);
 
       store.setToolchains(pythonToolchain, cppToolchain);

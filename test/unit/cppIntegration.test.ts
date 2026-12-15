@@ -1879,9 +1879,15 @@ describe('Phase 6 — C++ Integration (Static Analysis, Callgrind, Optimizations
       const mainCpp = path.join(wsRoot, 'main.cpp');
       const helperCpp = path.join(wsRoot, 'helper.cpp');
       const headerHpp = path.join(wsRoot, 'include', 'calc.hpp');
+      const testsDir = path.join(wsRoot, 'tests');
+      const helperInTestsCpp = path.join(testsDir, 'test_helper.cpp');
+      const driverInTestsCpp = path.join(testsDir, 'test_driver.cpp');
       await fs.promises.writeFile(headerHpp, '#pragma once\nint compute(int x);\n', 'utf8');
       await fs.promises.writeFile(helperCpp, '#include "include/calc.hpp"\nint compute(int x) { return x + 1; }\n', 'utf8');
       await fs.promises.writeFile(mainCpp, '#include "include/calc.hpp"\nint main() { return compute(1); }\n', 'utf8');
+      await fs.promises.mkdir(testsDir, { recursive: true });
+      await fs.promises.writeFile(helperInTestsCpp, 'int shared_fixture_val() { return 5; }\n', 'utf8');
+      await fs.promises.writeFile(driverInTestsCpp, 'int main() { return 0; }\n', 'utf8');
 
       let shortWsRoot = wsRoot;
       let shortStageDir = stageDir;
@@ -1912,6 +1918,13 @@ describe('Phase 6 — C++ Integration (Static Analysis, Callgrind, Optimizations
       assert.strictEqual(companions.length, 1);
       assert.strictEqual(path.basename(companions[0]), 'helper.cpp');
 
+      const driverCompanions = await resolveCompanionCppSources(shortWsRoot, driverInTestsCpp);
+      assert.ok(
+        driverCompanions.some(
+          (p) => path.resolve(p) === path.resolve(shortWsRoot, 'tests', 'test_helper.cpp')
+        )
+      );
+
       const rebased = rebaseFlagsForStagedWorkspace(
         ['-O2', `-I${longHeaderDir}`],
         shortWsRoot,
@@ -1919,6 +1932,7 @@ describe('Phase 6 — C++ Integration (Static Analysis, Callgrind, Optimizations
       );
       const rebasedInclude = rebased.find((f) => f.startsWith('-I'))?.slice(2);
       assert.ok(rebasedInclude);
+      assert.strictEqual(rebasedInclude, path.resolve(shortStageDir, 'include'));
       assert.strictEqual(rebasedInclude.includes('..'), false);
       assert.strictEqual(path.basename(rebasedInclude), 'include');
 

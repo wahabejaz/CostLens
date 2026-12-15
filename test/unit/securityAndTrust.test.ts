@@ -9,6 +9,7 @@ import {
   detectPythonToolchain,
   PythonToolchainStatus,
 } from '../../src/integrations/toolManager';
+import { ProcessRunResult } from '../../src/security/processRunner';
 import {
   renderOptimizationComparisonReportHtml,
   renderPostExecutionReportHtml,
@@ -176,14 +177,51 @@ describe('Security, Trust, CSP, Concurrency & Dependency Health', () => {
       const badCpp = path.join(tmpRoot, 'missing-g++.exe');
       const badTidy = path.join(tmpRoot, 'missing-clang-tidy.exe');
       const badGb = path.join(tmpRoot, 'missing-gbench');
+      const pythonProbeResult: ProcessRunResult = {
+        exitCode: 0,
+        stdout: JSON.stringify({
+          version: '3.12.0',
+          executable: path.join(tmpRoot, 'python.exe'),
+          radon: { available: false },
+          scalene: { available: false },
+        }),
+        stderr: '',
+        timedOut: false,
+        cancelled: false,
+        truncated: false,
+        durationMs: 0,
+      };
+      const failedProbeResult: ProcessRunResult = {
+        exitCode: 1,
+        stdout: '',
+        stderr: '',
+        timedOut: false,
+        cancelled: false,
+        truncated: false,
+        durationMs: 0,
+      };
+      const runProcessFn = async (
+        command: string,
+        args: readonly string[]
+      ): Promise<ProcessRunResult> => {
+        if ([badPy, badCpp, badTidy].includes(command)) {
+          throw Object.assign(new Error('Configured executable not found'), { code: 'ENOENT' });
+        }
+        return args.includes('-c') ? pythonProbeResult : failedProbeResult;
+      };
 
       const [pyTc, cppTc] = await Promise.all([
-        detectPythonToolchain({ rootPath: tmpRoot, configuredPythonPath: badPy }),
+        detectPythonToolchain({
+          rootPath: tmpRoot,
+          configuredPythonPath: badPy,
+          runProcessFn,
+        }),
         detectCppToolchain({
           rootPath: tmpRoot,
           configuredCompilerPath: badCpp,
           configuredClangTidyPath: badTidy,
           configuredGoogleBenchmarkPath: badGb,
+          runProcessFn,
         }),
       ]);
 

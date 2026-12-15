@@ -1227,7 +1227,22 @@ describe('VS Code Providers & Extension Activation', () => {
       'Dashboard Actions should include Check Environment & Dependencies'
     );
 
-    const depReport = await runCheckEnvironmentCommand(store, silentLogger);
+    const depReport = await runCheckEnvironmentCommand(store, silentLogger, async (_command, args) => ({
+      exitCode: args.includes('-c') ? 0 : 1,
+      stdout: args.includes('-c')
+        ? JSON.stringify({
+            version: '3.12.0',
+            executable: 'python',
+            radon: { available: false },
+            scalene: { available: false },
+          })
+        : '',
+      stderr: '',
+      timedOut: false,
+      cancelled: false,
+      truncated: false,
+      durationMs: 0,
+    }));
     assert.ok(depReport.items.some((i) => i.id === 'python-interpreter' && i.category === 'required'));
 
     // Concurrency guard prevents overlapping scan while an operation is active

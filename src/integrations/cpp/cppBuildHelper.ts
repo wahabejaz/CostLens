@@ -290,7 +290,7 @@ export function rebaseFlagsForStagedWorkspace(
     const dirPath = flag.slice(2);
     if (path.isAbsolute(dirPath) && isPathInsideRoot(rootResolved, dirPath)) {
       const rel = getCanonicalRelativePath(rootResolved, dirPath);
-      const rebased = rel ? path.resolve(stageResolved, rel) : stageResolved;
+      const rebased = rel ? path.resolve(stageDir, rel) : path.resolve(stageDir);
       if (isPathInsideRoot(stageResolved, rebased)) {
         return `${prefix}${rebased}`;
       }
@@ -454,7 +454,12 @@ export async function resolveCompanionCppSources(
       if (isTestSourceOrFrameworkTu(filePath, text)) {
         continue;
       }
-      companions.push(filePath);
+      const relativePath = getCanonicalRelativePath(rootResolved, filePath);
+      const rootRelativePath = path.resolve(rootPath, relativePath);
+      if (!isPathInsideRoot(rootResolved, rootRelativePath)) {
+        continue;
+      }
+      companions.push(rootRelativePath);
     } catch {
       // Ignore unreadable companion source
     }

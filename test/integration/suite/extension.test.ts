@@ -3,8 +3,8 @@ import * as vscode from 'vscode';
 
 suite('CostLens Extension Integration Suite', () => {
   test('Extension activates and registers all CostLens commands', async () => {
-    const extension = vscode.extensions.getExtension('wahabejaz.costlens');
-    assert.ok(extension, 'CostLens extension (wahabejaz.costlens) should be discovered by VS Code');
+    const extension = vscode.extensions.getExtension('costlens.costlens');
+    assert.ok(extension, 'CostLens extension (costlens.costlens) should be discovered by VS Code');
     await extension.activate();
     assert.strictEqual(extension.isActive, true);
 

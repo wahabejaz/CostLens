@@ -65,10 +65,11 @@ const SINGLE_PROBE_SCRIPT = [
 async function probePythonWithTools(
   command: string,
   prefixArgs: string[],
-  timeoutMs: number
+  timeoutMs: number,
+  runProcessFn: typeof runProcess
 ): Promise<CombinedPythonProbeResult | null> {
   try {
-    const res = await runProcess(command, [...prefixArgs, '-c', SINGLE_PROBE_SCRIPT], {
+    const res = await runProcessFn(command, [...prefixArgs, '-c', SINGLE_PROBE_SCRIPT], {
       timeoutMs: Math.min(timeoutMs, 5000),
     });
     if (res.exitCode !== 0 || res.timedOut) {
@@ -150,8 +151,10 @@ export async function detectPythonToolchain(options: {
   configuredPythonPath?: string;
   timeoutMs?: number;
   untrustedWorkspace?: boolean;
+  runProcessFn?: typeof runProcess;
 }): Promise<PythonToolchainStatus> {
   const timeoutMs = options.timeoutMs ?? 15000;
+  const runProcessFn = options.runProcessFn ?? runProcess;
   const limitations: string[] = [];
   const misconfiguredTools: MisconfiguredToolNotice[] = [];
   const rawCandidates: Array<{ command: string; prefixArgs: string[] }> = [];
@@ -195,7 +198,8 @@ export async function detectPythonToolchain(options: {
     const found = await probePythonWithTools(
       candidates[i].command,
       candidates[i].prefixArgs,
-      timeoutMs
+      timeoutMs,
+      runProcessFn
     );
     if (found) {
       primaryProbe = found;
@@ -272,7 +276,9 @@ export async function detectPythonToolchain(options: {
     // Probe remaining interpreters once each in parallel only when primary lacks Radon or Scalene
     const remainingCandidates = candidates.slice(primaryCandidateIndex + 1);
     const probedFallbacks = await Promise.all(
-      remainingCandidates.map((c) => probePythonWithTools(c.command, c.prefixArgs, timeoutMs))
+      remainingCandidates.map((c) =>
+        probePythonWithTools(c.command, c.prefixArgs, timeoutMs, runProcessFn)
+      )
     );
 
     const seen = new Set<string>([dedupeKeyForExecutable(python.executablePath)]);
@@ -374,10 +380,11 @@ export interface CppToolchainStatus {
 async function probeBinaryVersion(
   command: string,
   args: readonly string[],
-  timeoutMs: number
+  timeoutMs: number,
+  runProcessFn: typeof runProcess
 ): Promise<{ ok: boolean; output: string }> {
   try {
-    const res = await runProcess(command, args, {
+    const res = await runProcessFn(command, args, {
       timeoutMs: Math.min(timeoutMs, 5000),
     });
     const combined = `${res.stdout}\n${res.stderr}`.trim();
@@ -641,8 +648,10 @@ export async function detectCppToolchain(options: {
   configuredGoogleBenchmarkPath?: string;
   timeoutMs?: number;
   untrustedWorkspace?: boolean;
+  runProcessFn?: typeof runProcess;
 }): Promise<CppToolchainStatus> {
   const timeoutMs = options.timeoutMs ?? 15000;
+  const runProcessFn = options.runProcessFn ?? runProcess;
   const limitations: string[] = [];
   const misconfiguredTools: MisconfiguredToolNotice[] = [];
 
@@ -678,7 +687,7 @@ export async function detectCppToolchain(options: {
   for (let i = 0; i < compilerCandidates.length; i++) {
     const cand = compilerCandidates[i];
     const probeArgs = cand.kind === 'cl' ? [] : ['--version'];
-    const probe = await probeBinaryVersion(cand.command, probeArgs, timeoutMs);
+    const probe = await probeBinaryVersion(cand.command, probeArgs, timeoutMs, runProcessFn);
     if (probe.ok) {
       compiler = {
         kind: cand.kind,
@@ -717,7 +726,7 @@ export async function detectCppToolchain(options: {
   };
 
   for (const cmd of Array.from(new Set(clangCmdCandidates))) {
-    const probe = await probeBinaryVersion(cmd, ['--version'], timeoutMs);
+    const probe = await probeBinaryVersion(cmd, ['--version'], timeoutMs, runProcessFn);
     if (probe.ok && /clang/i.test(probe.output)) {
       clangAst = {
         available: true,
@@ -750,7 +759,7 @@ export async function detectCppToolchain(options: {
   const dedupedTidy = Array.from(new Set(tidyCmdCandidates));
   for (let i = 0; i < dedupedTidy.length; i++) {
     const cmd = dedupedTidy[i];
-    const probe = await probeBinaryVersion(cmd, ['--version'], timeoutMs);
+    const probe = await probeBinaryVersion(cmd, ['--version'], timeoutMs, runProcessFn);
     if (probe.ok) {
       clangTidy = {
         available: true,
@@ -781,7 +790,7 @@ export async function detectCppToolchain(options: {
   };
 
   if (!isWindows()) {
-    const valProbe = await probeBinaryVersion('valgrind', ['--version'], timeoutMs);
+    const valProbe = await probeBinaryVersion('valgrind', ['--version'], timeoutMs, runProcessFn);
     if (valProbe.ok) {
       callgrind = {
         available: true,
@@ -790,12 +799,13 @@ export async function detectCppToolchain(options: {
       };
     }
   } else {
-    const wslValProbe = await probeBinaryVersion('wsl', ['valgrind', '--version'], 3000);
+    const wslValProbe = await probeBinaryVersion('wsl', ['valgrind', '--version'], 3000, runProcessFn);
     if (wslValProbe.ok && /valgrind/i.test(wslValProbe.output)) {
       const wslCompilerProbe = await probeBinaryVersion(
         'wsl',
         ['sh', '-c', 'command -v g++ || command -v clang++'],
-        3000
+        3000,
+        runProcessFn
       );
       if (wslCompilerProbe.ok && wslCompilerProbe.output.trim()) {
         callgrind = {
@@ -836,9 +846,19 @@ export async function detectCppToolchain(options: {
       cmakePrefixPath: gbenchInstall.prefix,
     };
   } else {
-    const gbenchProbe = await probeBinaryVersion('pkg-config', ['--modversion', 'benchmark'], timeoutMs);
+    const gbenchProbe = await probeBinaryVersion(
+      'pkg-config',
+      ['--modversion', 'benchmark'],
+      timeoutMs,
+      runProcessFn
+    );
     if (gbenchProbe.ok) {
-      const cflagsRes = await probeBinaryVersion('pkg-config', ['--cflags', '--libs', 'benchmark'], timeoutMs);
+      const cflagsRes = await probeBinaryVersion(
+        'pkg-config',
+        ['--cflags', '--libs', 'benchmark'],
+        timeoutMs,
+        runProcessFn
+      );
       const includeDirs: string[] = [];
       const libraryDirs: string[] = [];
       const libraries: string[] = [];
