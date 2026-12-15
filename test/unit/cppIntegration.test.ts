@@ -32,6 +32,7 @@ import {
   buildRuntimeExecutionEnv,
   hasMainEntrypoint,
   mergeCompileCommandFlags,
+  normalizeComparePath,
   parseCompileCommandsJson,
   rebaseFlagsForStagedWorkspace,
   resolveCompanionCppSources,
@@ -1417,7 +1418,9 @@ describe('Phase 6 — C++ Integration (Static Analysis, Callgrind, Optimizations
 
       // Finding 5: Shared helper inside tests/ IS included when compiling test driver, while test/main files are excluded
       const driverCompanions = await resolveCompanionCppSources(tmpRoot, standaloneA);
-      assert.ok(driverCompanions.some((p) => path.resolve(p) === path.resolve(helperInTestsCpp)));
+      assert.ok(
+        driverCompanions.some((p) => normalizeComparePath(p) === normalizeComparePath(helperInTestsCpp))
+      );
       assert.ok(!driverCompanions.some((p) => path.resolve(p) === path.resolve(conflictingMain)));
 
       // Finding 1B: Standalone direct compile fails + CMakeLists.txt exists => falls back cleanly to CMake/CTest

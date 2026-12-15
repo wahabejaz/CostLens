@@ -4,6 +4,7 @@ import {
   canonicalizePathSync,
   getCanonicalRelativePath,
   isPathInsideRoot,
+  normalizePathForComparison,
 } from '../../security/pathValidator';
 import { parseCliArgs } from '../../utils/cliArgs';
 import { CppCompilerSpec } from '../toolManager';
@@ -226,8 +227,7 @@ export async function parseCompileCommandsJson(
 }
 
 export function normalizeComparePath(p: string): string {
-  const resolved = canonicalizePathSync(p);
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  return normalizePathForComparison(p);
 }
 
 function stripCppCommentsAndStringsForScan(text: string): string {

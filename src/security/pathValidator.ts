@@ -104,6 +104,16 @@ export function canonicalizePathSync(targetPath: string): string {
 }
 
 /**
+ * Produces a stable path key, resolving existing filesystem aliases and applying
+ * case-insensitive comparison only to Windows paths.
+ */
+export function normalizePathForComparison(targetPath: string): string {
+  const { pathOps, isWin } = getPathOps(targetPath);
+  const canonical = canonicalizeWithOps(targetPath, pathOps, isWin);
+  return isWin ? canonical.toLowerCase() : canonical;
+}
+
+/**
  * Computes a relative path using canonicalized root and target paths so mixed
  * Windows 8.3 short paths (`RUNNER~1`) and long paths (`runneradmin`) align.
  */

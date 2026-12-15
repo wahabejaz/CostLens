@@ -5,6 +5,7 @@ import * as os from 'os';
 import * as path from 'path';
 import {
   isPathInsideRoot,
+  normalizePathForComparison,
   resolveSafePath,
   resolveSafePathWithRealpath,
 } from '../../src/security/pathValidator';
@@ -61,6 +62,46 @@ describe('pathValidator', () => {
     const resolved = await resolveSafePath(tempRoot, 'main.py');
     assert.strictEqual(path.basename(resolved), 'main.py');
     assert.strictEqual(isPathInsideRoot(tempRoot, resolved), true);
+  });
+
+  it('normalizes absolute, relative, and Windows path aliases for comparison', async () => {
+    const filePath = path.join(tempRoot, 'Source', 'Module.cpp');
+    await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+    await fs.promises.writeFile(filePath, 'int value() { return 1; }\n', 'utf8');
+
+    assert.strictEqual(normalizePathForComparison(filePath), normalizePathForComparison(filePath));
+    assert.strictEqual(
+      normalizePathForComparison(path.relative(process.cwd(), filePath)),
+      normalizePathForComparison(filePath)
+    );
+
+    assert.strictEqual(
+      normalizePathForComparison('C:\\Workspace\\Source\\Module.cpp'),
+      normalizePathForComparison('c:/workspace/source/module.cpp')
+    );
+
+    if (process.platform !== 'win32') {
+      assert.notStrictEqual(
+        normalizePathForComparison('/workspace/Source/Module.cpp'),
+        normalizePathForComparison('/workspace/source/module.cpp')
+      );
+    } else {
+      const shortRoot = cp
+        .spawnSync('cmd.exe', ['/d', '/c', 'for %I in ("%COSTLENS_TMP%") do @echo %~sI'], {
+          env: { ...process.env, COSTLENS_TMP: tempRoot },
+          encoding: 'utf8',
+          shell: false,
+          windowsHide: true,
+        })
+        .stdout?.trim()
+        .replace(/^"+|"+$/g, '');
+      if (shortRoot && shortRoot.includes('~') && fs.existsSync(shortRoot)) {
+        assert.strictEqual(
+          normalizePathForComparison(path.join(shortRoot, 'Source', 'Module.cpp')),
+          normalizePathForComparison(filePath)
+        );
+      }
+    }
   });
 
   it('throws when resolving a path escaping project root', async () => {
@@ -173,6 +214,10 @@ describe('pathValidator', () => {
 
       const linkedFile = path.join(linkDir, 'secret.py');
       assert.strictEqual(isPathInsideRoot(tempRoot, linkedFile), false);
+      assert.strictEqual(
+        normalizePathForComparison(linkedFile),
+        normalizePathForComparison(secretFile)
+      );
       await assert.rejects(() => resolveSafePath(tempRoot, path.join('escape_junction', 'secret.py')), /Security violation/);
     } finally {
       await fs.promises.rm(outsideDir, { recursive: true, force: true });
