@@ -16,6 +16,13 @@ export function escapeHtml(value: string): string {
     .replace(/'/g, '&#39;');
 }
 
+function renderJaxBadge(jax?: { transformationKind?: string }): string {
+  if (!jax) {
+    return '';
+  }
+  return ` <span class="badge badge-jax">JAX ${escapeHtml(jax.transformationKind ?? 'acceleration')}</span>`;
+}
+
 function renderOptimizationRecommendationsRows(
   items: readonly OptimizationRecommendationEntry[],
   includeMeasuredColumn: boolean
@@ -34,6 +41,13 @@ function renderOptimizationRecommendationsRows(
         item.transformationKind === 'code-transformation'
           ? 'Code Transformation'
           : 'Guidance Only';
+      const jaxInfoHtml = item.jax
+        ? `<div class="muted">Requires optional <code>${escapeHtml(item.jax.requiresDependency)}</code>${
+            item.jax.helperName
+              ? ` &bull; helper <code>${escapeHtml(item.jax.helperName)}</code>`
+              : ''
+          }${item.jax.inputDescription ? `<br/>Inputs: ${escapeHtml(item.jax.inputDescription)}` : ''}</div>`
+        : '';
       const caveats = [
         ...item.behaviorPreservationNotes.map((n) => `<li><strong>Behavior:</strong> ${escapeHtml(n)}</li>`),
         ...item.edgeCaseWarnings.map((w) => `<li><strong>Caveat:</strong> ${escapeHtml(w)}</li>`),
@@ -47,11 +61,11 @@ function renderOptimizationRecommendationsRows(
         : '';
 
       return `<tr>
-        <td>${evidenceBadge}<div class="muted">${escapeHtml(kindLabel)} &bull; Priority ${item.priorityScore}/100</div></td>
+        <td>${evidenceBadge}${renderJaxBadge(item.jax)}<div class="muted">${escapeHtml(kindLabel)} &bull; Priority ${item.priorityScore}/100</div></td>
         <td><code>${escapeHtml(item.relativePath)}:${item.line}</code>${
           item.functionName ? `<div class="muted">${escapeHtml(item.functionName)}</div>` : ''
         }</td>
-        <td><strong>${escapeHtml(item.title)}</strong><div class="muted">${escapeHtml(item.category)} &bull; <code>${escapeHtml(item.ruleId)}</code></div><div class="muted">${escapeHtml(item.rationale)}</div>${snippetHtml}</td>
+        <td><strong>${escapeHtml(item.title)}</strong><div class="muted">${escapeHtml(item.category)} &bull; <code>${escapeHtml(item.ruleId)}</code></div>${jaxInfoHtml}<div class="muted">${escapeHtml(item.rationale)}</div>${snippetHtml}</td>
         <td><code>${escapeHtml(item.expectedComplexityDelta ?? item.staticComplexity ?? '—')}</code></td>
         ${measuredCell}
         <td><ul class="notes-list">${caveats || '<li class="muted">None</li>'}</ul></td>
@@ -146,6 +160,50 @@ const PRINT_AND_EXPORT_CSS = `
       pre { background: #f6f8fa; }
     }`;
 
+function renderJaxAnalysisCard(report: PreExecutionReport): string {
+  const jax = report.jaxAnalysis;
+  if (!jax) {
+    return '';
+  }
+  const runtimeStatus = jax.jaxAvailable
+    ? `available${jax.jaxVersion ? ` (JAX ${jax.jaxVersion})` : ''}`
+    : 'not installed (optional) — static previews are still generated; verification and benchmarking require JAX';
+  const installHintLine =
+    !jax.jaxAvailable && report.toolStatus.jaxInstallHint
+      ? `<div class="muted">Install hint: <code>${escapeHtml(report.toolStatus.jaxInstallHint)}</code></div>`
+      : '';
+  const unsuitableHtml =
+    jax.unsuitable.length > 0
+      ? `<table>
+          <thead><tr><th>Function</th><th>Location</th><th>Reasons JAX Optimization Is Unsuitable</th></tr></thead>
+          <tbody>${jax.unsuitable
+            .map(
+              (u) => `<tr>
+                <td><code>${escapeHtml(u.functionName)}</code></td>
+                <td><code>${escapeHtml(u.relativePath)}:${u.line}</code></td>
+                <td><ul class="notes-list">${u.reasons
+                  .map((r) => `<li>${escapeHtml(r)}</li>`)
+                  .join('')}</ul></td>
+              </tr>`
+            )
+            .join('\n')}</tbody>
+        </table>`
+      : '<p class="muted">No numeric functions were rejected by the JAX suitability checks.</p>';
+  const limitationsHtml =
+    jax.limitations.length > 0
+      ? `<details><summary>JAX analysis limitations (${jax.limitations.length})</summary><ul class="notes-list">${jax.limitations
+          .map((item) => `<li>${escapeHtml(item)}</li>`)
+          .join('')}</ul></details>`
+      : '';
+  return `<section class="card">
+    <h2>JAX Numerical Acceleration Analysis (Optional)</h2>
+    <p class="muted">Static JAX suitability scan detected <strong>${jax.candidatesCount}</strong> candidate function(s) and <strong>${jax.unsuitable.length}</strong> unsuitable/unsupported function(s). JAX runtime: ${escapeHtml(runtimeStatus)}. Only conservative top-level numeric sequence operations are supported; arbitrary Python code is not transformed.</p>
+    ${installHintLine}
+    ${unsuitableHtml}
+    ${limitationsHtml}
+  </section>`;
+}
+
 export function renderPreExecutionReportHtml(
   report: PreExecutionReport,
   options?: { includeExportButton?: boolean }
@@ -235,6 +293,7 @@ export function renderPreExecutionReportHtml(
     .badge-low { background: #1d3d5c; color: #cfe8ff; }
     .badge-confirmed { background: #1e5c34; color: #c7f9d4; }
     .badge-estimate { background: #2c3e55; color: #d6e9ff; }
+    .badge-jax { background: #3b2767; color: #e9dcff; }
     .notes-list { margin: 0; padding-left: 16px; font-size: 12px; }
     .snippet-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 6px; }
     pre { margin: 4px 0 0 0; padding: 8px; background: rgba(0,0,0,0.25); border: 1px solid var(--border); border-radius: 6px; overflow-x: auto; }
@@ -248,6 +307,10 @@ export function renderPreExecutionReportHtml(
       <div class="tag">${escapeHtml(report.label)}</div>
       <h1>Pre-Execution Cost Report — ${escapeHtml(report.project.name)}</h1>
       <div class="muted">Generated ${escapeHtml(report.generatedAt)} &bull; Language: ${escapeHtml(report.project.languageMode)} &bull; Python ${escapeHtml(report.toolStatus.pythonVersion ?? 'N/A')} &bull; Radon ${escapeHtml(report.toolStatus.radonVersion ?? 'Not installed')}${
+        report.toolStatus.jaxVersion || report.toolStatus.jaxInstallHint
+          ? ` &bull; JAX ${escapeHtml(report.toolStatus.jaxVersion ?? 'Not installed (optional)')}`
+          : ''
+      }${
         report.toolStatus.cppCompiler
           ? ` &bull; C++: ${escapeHtml(report.toolStatus.cppCompiler)} (${escapeHtml(report.toolStatus.clangAst ?? 'structural')})`
           : ''
@@ -297,6 +360,8 @@ export function renderPreExecutionReportHtml(
   </section>
 
   ${renderOptimizationRecommendationsCard(report.optimizationRecommendations, false)}
+
+  ${renderJaxAnalysisCard(report)}
 
   ${parseErrorsHtml}
 
@@ -440,6 +505,7 @@ export function renderPostExecutionReportHtml(
     .badge-low { background: #1d3d5c; color: #cfe8ff; }
     .badge-confirmed { background: #1e5c34; color: #c7f9d4; }
     .badge-estimate { background: #2c3e55; color: #d6e9ff; }
+    .badge-jax { background: #3b2767; color: #e9dcff; }
     .notes-list { margin: 0; padding-left: 16px; font-size: 12px; }
     .snippet-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 6px; }
     pre { margin: 4px 0 0 0; padding: 8px; background: rgba(0,0,0,0.25); border: 1px solid var(--border); border-radius: 6px; overflow-x: auto; }
@@ -569,6 +635,80 @@ export function renderOptimizationComparisonReportHtml(
                 : '<span class="badge badge-estimate">Static Estimate</span>';
             const acceptedTag = c.accepted ? ' &bull; <span class="badge badge-low">APPLIED</span>' : '';
             const b = c.benchmark;
+            const jaxDetails = b?.jax;
+            const jaxMeta = c.jax;
+            const hasJax = Boolean(jaxMeta || jaxDetails);
+            const jaxBadge = hasJax
+              ? renderJaxBadge({
+                  transformationKind: jaxMeta?.transformationKind ?? jaxDetails?.transformationKind,
+                })
+              : '';
+            const jaxNoteLines: string[] = [];
+            if (hasJax) {
+              jaxNoteLines.push(
+                `<div class="muted">JAX <code>${escapeHtml(jaxMeta?.transformationKind ?? jaxDetails?.transformationKind ?? 'acceleration')}</code>${
+                  jaxMeta
+                    ? ` &bull; requires optional <code>${escapeHtml(jaxMeta.requiresDependency)}</code>`
+                    : ''
+                }${jaxMeta?.inputDescription ? ` &bull; ${escapeHtml(jaxMeta.inputDescription)}` : ''}</div>`
+              );
+            }
+            if (jaxDetails) {
+              const compileParts: string[] = [];
+              if (jaxDetails.jitCompileTimeMs !== undefined) {
+                compileParts.push(
+                  `JIT compile est. ${formatMsForHtml(jaxDetails.jitCompileTimeMs)} excluded from steady-state` +
+                    (jaxDetails.firstOptimizedCallMs !== undefined
+                      ? ` (first optimized call ${formatMsForHtml(jaxDetails.firstOptimizedCallMs)})`
+                      : '')
+                );
+              } else if (jaxDetails.firstOptimizedCallMs !== undefined) {
+                compileParts.push(
+                  `first optimized call ${formatMsForHtml(jaxDetails.firstOptimizedCallMs)} excluded from steady-state`
+                );
+              }
+              if (jaxDetails.syncStrategy) {
+                compileParts.push(`sync: ${escapeHtml(jaxDetails.syncStrategy)}`);
+              }
+              if (jaxDetails.benchmarkSize !== undefined) {
+                compileParts.push(`benchmark size ${jaxDetails.benchmarkSize}`);
+              }
+              if (jaxDetails.verificationCases !== undefined) {
+                compileParts.push(`${jaxDetails.verificationCases} verification case(s)`);
+              }
+              if (
+                jaxDetails.toleranceRtol !== undefined ||
+                jaxDetails.toleranceAtol !== undefined
+              ) {
+                compileParts.push(
+                  `tolerance rtol=${jaxDetails.toleranceRtol ?? 'default'}, atol=${jaxDetails.toleranceAtol ?? 'default'}`
+                );
+              }
+              if (compileParts.length > 0) {
+                jaxNoteLines.push(`<div class="muted">${compileParts.join(' &bull; ')}</div>`);
+              }
+              const envParts: string[] = [];
+              if (jaxDetails.jaxVersion) {
+                envParts.push(`JAX ${jaxDetails.jaxVersion}`);
+              }
+              if (jaxDetails.jaxlibVersion) {
+                envParts.push(`jaxlib ${jaxDetails.jaxlibVersion}`);
+              }
+              if (jaxDetails.x64Enabled !== undefined) {
+                envParts.push(
+                  `x64 ${jaxDetails.x64Enabled ? 'enabled' : 'disabled (float32/int32)'}`
+                );
+              }
+              if (jaxDetails.devices && jaxDetails.devices.length > 0) {
+                envParts.push(`devices: ${jaxDetails.devices.join(', ')}`);
+              }
+              if (envParts.length > 0) {
+                jaxNoteLines.push(
+                  `<div class="muted">${envParts.map((part) => escapeHtml(part)).join(' &bull; ')}</div>`
+                );
+              }
+            }
+            const jaxNotesHtml = jaxNoteLines.join('');
             const origTime = b
               ? `${formatMsForHtml(b.originalMedianMs)}<div class="muted">&plusmn; ${formatMsForHtml(b.originalStdDevMs)}</div>`
               : 'N/A';
@@ -588,15 +728,20 @@ export function renderOptimizationComparisonReportHtml(
                   ? `<span class="muted">Unverified</span><div class="muted">${b.runs} runs (${b.warmupRuns} warmup)</div>`
                   : 'N/A';
             const memCell = b
-              ? `${escapeHtml(formatMemoryDeltaForHtml(b.memoryDeltaBytes))}<div class="muted">${escapeHtml(formatBytesForHtml(b.originalPeakMemoryBytes))} &rarr; ${escapeHtml(formatBytesForHtml(b.optimizedPeakMemoryBytes))}</div>`
+              ? b.jax &&
+                b.memoryDeltaBytes === undefined &&
+                b.originalPeakMemoryBytes === undefined &&
+                b.optimizedPeakMemoryBytes === undefined
+                ? '<span class="muted">N/A</span><div class="muted">JAX device buffers are not captured by tracemalloc</div>'
+                : `${escapeHtml(formatMemoryDeltaForHtml(b.memoryDeltaBytes))}<div class="muted">${escapeHtml(formatBytesForHtml(b.originalPeakMemoryBytes))} &rarr; ${escapeHtml(formatBytesForHtml(b.optimizedPeakMemoryBytes))}</div>`
               : 'N/A';
 
             return `<tr>
-              <td>${statusBadge}${acceptedTag}<div class="muted" style="margin-top:4px">${evidenceBadge}</div></td>
+              <td>${statusBadge}${acceptedTag}${jaxBadge}<div class="muted" style="margin-top:4px">${evidenceBadge}</div></td>
               <td><code>${escapeHtml(c.relativePath)}</code>${
                 c.functionName ? `<div class="muted">${escapeHtml(c.functionName)}</div>` : ''
               }</td>
-              <td><strong>${escapeHtml(c.optimizationTitle)}</strong><div class="muted">${escapeHtml(c.category)} &bull; <code>${escapeHtml(c.ruleId)}</code></div><div class="muted">${escapeHtml(c.correctnessDetails ?? '')}</div></td>
+              <td><strong>${escapeHtml(c.optimizationTitle)}</strong><div class="muted">${escapeHtml(c.category)} &bull; <code>${escapeHtml(c.ruleId)}</code></div><div class="muted">${escapeHtml(c.correctnessDetails ?? '')}</div>${jaxNotesHtml}</td>
               <td>${origTime}</td>
               <td>${optTime}</td>
               <td>${speedupCell}</td>
@@ -613,6 +758,12 @@ export function renderOptimizationComparisonReportHtml(
 
   const exportBar = renderExportBar(options?.includeExportButton);
   const cspNonceC = options?.includeExportButton ? generateCspNonce() : undefined;
+  const hasJaxComparisons = report.comparisons.some((c) =>
+    Boolean(c.jax || c.benchmark?.jax)
+  );
+  const jaxBenchmarkedCount =
+    report.summary.jaxBenchmarkedCount ??
+    report.comparisons.filter((c) => Boolean(c.jax || c.benchmark?.jax)).length;
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -654,6 +805,7 @@ export function renderOptimizationComparisonReportHtml(
     .badge-low { background: #1d3d5c; color: #cfe8ff; }
     .badge-confirmed { background: #1e5c34; color: #c7f9d4; }
     .badge-estimate { background: #2c3e55; color: #d6e9ff; }
+    .badge-jax { background: #3b2767; color: #e9dcff; }
     .notes-list { margin: 0; padding-left: 16px; font-size: 12px; }
     .snippet-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 6px; }
     pre { margin: 4px 0 0 0; padding: 8px; background: rgba(0,0,0,0.25); border: 1px solid var(--border); border-radius: 6px; overflow-x: auto; }
@@ -678,6 +830,11 @@ export function renderOptimizationComparisonReportHtml(
     <div class="metric"><div class="label">Measured Faster</div><div class="value">${report.summary.improvedCount}</div></div>
     <div class="metric"><div class="label">Best Verified Speedup</div><div class="value">${report.summary.bestSpeedupFactor !== undefined ? `${report.summary.bestSpeedupFactor.toFixed(2)}x` : 'N/A'}</div></div>
     <div class="metric"><div class="label">Best Peak Memory Saved</div><div class="value">${report.summary.bestMemorySavingsBytes !== undefined ? escapeHtml(formatBytesForHtml(report.summary.bestMemorySavingsBytes)) : 'N/A'}</div></div>
+    ${
+      hasJaxComparisons
+        ? `<div class="metric"><div class="label">JAX Benchmarked</div><div class="value">${jaxBenchmarkedCount}</div></div>`
+        : ''
+    }
   </section>
 
   <section class="card">
@@ -697,6 +854,11 @@ export function renderOptimizationComparisonReportHtml(
   <section class="card">
     <h2>Before vs. After Controlled Benchmark Results (${report.comparisons.length})</h2>
     <p class="muted">Candidates are staged purely in memory without modifying source files on disk. Warmup iterations precede interleaved original/candidate runs; median wall-clock duration and peak traced heap memory are reported alongside sample standard deviation.</p>
+    ${
+      hasJaxComparisons
+        ? '<p class="muted">JAX candidates: every optimized call is synchronized inside the timer so asynchronous dispatch is included. The first optimized call (JIT tracing/compilation plus dispatch and first execution) is measured separately and excluded from steady-state samples; the estimated compile overhead shown is the first-call time minus the steady-state optimized median. JAX memory is not reported because tracemalloc does not capture device buffers. Verification uses deterministic auto-generated numeric inputs derived from annotations.</p>'
+        : ''
+    }
     <table>
       <thead>
         <tr><th>Correctness &amp; Evidence</th><th>Location</th><th>Optimization &amp; Verification Details</th><th>Original Median</th><th>Optimized Median</th><th>Speedup</th><th>Peak Memory Delta</th></tr>

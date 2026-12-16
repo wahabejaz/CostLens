@@ -6,6 +6,7 @@ import {
   CostFinding,
   EvidenceSource,
   FindingSeverity,
+  JaxOptimizationMetadata,
   OptimizationCategory,
   OptimizationEditPreview,
   OptimizationSuggestion,
@@ -731,6 +732,7 @@ function makeSuggestion(
     behaviorPreservationNotes: string[];
     edgeCaseWarnings: string[];
     editPreview?: OptimizationEditPreview;
+    jax?: JaxOptimizationMetadata;
   }
 ): OptimizationSuggestion {
   const evidenceLabel =
@@ -762,10 +764,52 @@ function makeSuggestion(
     behaviorPreservationNotes: spec.behaviorPreservationNotes,
     edgeCaseWarnings: spec.edgeCaseWarnings,
     editPreview: spec.editPreview,
+    ...(spec.jax ? { jax: spec.jax } : {}),
     correctnessStatus: 'unverified',
     correctnessDetails:
       'Not yet executed against tests; inspect the diff preview and behavior notes before applying.',
   };
+}
+
+function buildJaxPreview(ctx: RuleContext): OptimizationEditPreview | undefined {
+  const { finding, sourceText } = ctx;
+  const jax = finding.jaxTransform;
+  if (!jax) {
+    return undefined;
+  }
+  const targetRange = jax.targetRange ?? finding.range;
+  if (sourceText) {
+    const slice = getLineSlice(sourceText, targetRange.start.line, targetRange.end.line);
+    if (
+      slice &&
+      slice.snippet.replace(/\r\n/g, '\n') === jax.originalSnippet.replace(/\r\n/g, '\n')
+    ) {
+      return makeEditPreview(
+        ctx,
+        slice.range,
+        slice.snippet,
+        jax.suggestedSnippet,
+        true,
+        jax.requiredImport
+      );
+    }
+    return makeEditPreview(
+      ctx,
+      targetRange,
+      jax.originalSnippet,
+      jax.suggestedSnippet,
+      false,
+      jax.requiredImport
+    );
+  }
+  return makeEditPreview(
+    ctx,
+    targetRange,
+    jax.originalSnippet,
+    jax.suggestedSnippet,
+    false,
+    jax.requiredImport
+  );
 }
 
 const OPTIMIZATION_RULES: readonly OptimizationRule[] = [
@@ -1472,6 +1516,31 @@ const OPTIMIZATION_RULES: readonly OptimizationRule[] = [
           'Inspect hot callers, copies, and allocations; verify improvements with `-O2` benchmarking'
         ),
       }),
+  },
+  {
+    ruleId: 'py-opt-jax-accelerate',
+    languages: ['python'],
+    matches: (f) => Boolean(f.jaxTransform) && f.category === 'numerical-compute',
+    build: (ctx) => {
+      const jax = ctx.finding.jaxTransform!;
+      return makeSuggestion(ctx, {
+        ruleId: 'py-opt-jax-accelerate',
+        title: jax.title,
+        category: 'numerical-acceleration',
+        transformationKind: 'code-transformation',
+        rationale: jax.rationale,
+        expectedComplexityDelta: jax.expectedComplexityDelta,
+        assumptions: jax.assumptions,
+        behaviorPreservationNotes: jax.behaviorPreservationNotes,
+        edgeCaseWarnings: jax.edgeCaseWarnings,
+        editPreview: buildJaxPreview(ctx),
+        jax: {
+          transformationKind: jax.transformationKind,
+          requiresDependency: 'jax',
+          inputDescription: jax.inputDescription,
+        },
+      });
+    },
   },
 ];
 

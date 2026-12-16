@@ -14,6 +14,7 @@ import {
   findPythonImportInsertLine,
   isCommentOnlyPreview,
 } from '../core/pythonRefactor';
+import { isJaxFinding } from '../integrations/jax/jaxEnvironment';
 import { detectPythonToolchain, PythonCommandSpec } from '../integrations/toolManager';
 import { runProcess } from '../security/processRunner';
 import { isWorkspaceTrusted } from '../security/workspaceTrust';
@@ -650,11 +651,10 @@ export async function runOptimizeFunctionCommand(
 
   if (choice === 'Verify & Benchmark' && snapshot.scanSummary && extensionPath) {
     const langFiles = snapshot.scanSummary.files.filter((f) => f.language === finding.language);
-    const workload = await resolveBenchmarkWorkload(
-      snapshot.scanSummary.rootPath,
-      langFiles,
-      finding
-    );
+    const workload: { entryArgs: string[]; entryFile?: string; callExpression?: string } | undefined =
+      isJaxFinding(finding)
+        ? { entryArgs: [] }
+        : await resolveBenchmarkWorkload(snapshot.scanSummary.rootPath, langFiles, finding);
     if (workload) {
       const benchResult = await executeBenchmarkForFinding(
         store,

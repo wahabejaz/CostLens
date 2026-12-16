@@ -3,10 +3,12 @@ import {
   mergeStaticAnalyses,
   NormalizedPythonAnalysis,
   normalizeCppStaticAnalysis,
+  normalizeJaxStaticAnalysis,
   normalizePythonStaticAnalysis,
 } from '../core/costModel';
 import { generateOptimizationSuggestions } from '../core/optimizationEngine';
 import { runCppStaticAnalyzers } from '../integrations/cpp/cppStaticAnalyzer';
+import { runJaxStaticAnalyzer } from '../integrations/jax/jaxStaticAnalyzer';
 import { runPythonStaticAnalyzers } from '../integrations/python/pythonStaticAnalyzer';
 import {
   CppToolchainStatus,
@@ -109,7 +111,8 @@ export async function runAnalyzeProjectCommand(
               logger.info(
                 `Using Python ${pythonToolchain.python.version} (${pythonToolchain.python.executablePath}); ` +
                   `Radon: ${pythonToolchain.radon.available ? `v${pythonToolchain.radon.version}` : 'not installed'}` +
-                  (pythonToolchain.radon.reason ? ` (${pythonToolchain.radon.reason})` : '')
+                  (pythonToolchain.radon.reason ? ` (${pythonToolchain.radon.reason})` : '') +
+                  `; JAX: ${pythonToolchain.jax?.available ? `v${pythonToolchain.jax.version ?? 'unknown'}` : 'not installed (optional)'}`
               );
 
               if (!pythonToolchain.radon.available && pythonToolchain.radon.installHint) {
@@ -129,14 +132,67 @@ export async function runAnalyzeProjectCommand(
                 signal: controller.signal,
               });
 
-              parts.push(
-                normalizePythonStaticAnalysis({
+              const normalizedPy = normalizePythonStaticAnalysis({
+                rootPath: scanSummary.rootPath,
+                raw: rawPy,
+                durationMs: Date.now() - startTime,
+                cyclomaticThreshold,
+              });
+
+              progress.report({ message: 'Checking JAX numerical acceleration candidates...' });
+              const jaxAvailable = Boolean(pythonToolchain.jax?.available);
+              try {
+                const rawJax = await runJaxStaticAnalyzer({
                   rootPath: scanSummary.rootPath,
-                  raw: rawPy,
-                  durationMs: Date.now() - startTime,
-                  cyclomaticThreshold,
-                })
-              );
+                  filePaths: pythonFiles,
+                  toolchain: pythonToolchain,
+                  extensionPath,
+                  timeoutMs,
+                  signal: controller.signal,
+                });
+                const normalizedJax = normalizeJaxStaticAnalysis({
+                  rootPath: scanSummary.rootPath,
+                  raw: rawJax,
+                });
+                normalizedPy.findings.push(...normalizedJax.findings);
+                normalizedPy.summary.jaxAnalysis = {
+                  candidatesCount: normalizedJax.findings.length,
+                  unsuitable: normalizedJax.diagnostics,
+                  limitations: rawJax.limitations,
+                  jaxAvailable,
+                  jaxVersion: jaxAvailable ? pythonToolchain.jax?.version : undefined,
+                };
+                for (const lim of rawJax.limitations) {
+                  if (!normalizedPy.summary.limitations.includes(lim)) {
+                    normalizedPy.summary.limitations.push(lim);
+                  }
+                }
+                normalizedPy.summary.optimizationOpportunitiesCount =
+                  normalizedPy.findings.filter((f) => Boolean(f.suggestedImprovement)).length;
+                logger.info(
+                  `JAX suitability analysis: ${normalizedJax.findings.length} candidate(s), ` +
+                    `${normalizedJax.diagnostics.length} unsuitable numeric function(s); ` +
+                    `JAX runtime: ${jaxAvailable ? `v${pythonToolchain.jax?.version ?? 'unknown'}` : 'not installed (optional)'}.`
+                );
+              } catch (jaxErr) {
+                if (controller.signal.aborted) {
+                  throw jaxErr;
+                }
+                const jaxMsg = jaxErr instanceof Error ? jaxErr.message : String(jaxErr);
+                logger.warn(`JAX suitability analysis skipped (non-fatal): ${jaxMsg}`);
+                normalizedPy.summary.jaxAnalysis = {
+                  candidatesCount: 0,
+                  unsuitable: [],
+                  limitations: [`JAX suitability analysis skipped: ${jaxMsg}`],
+                  jaxAvailable,
+                  jaxVersion: jaxAvailable ? pythonToolchain.jax?.version : undefined,
+                };
+                normalizedPy.summary.limitations.push(
+                  `JAX suitability analysis skipped (non-fatal): ${jaxMsg}`
+                );
+              }
+
+              parts.push(normalizedPy);
             }
           }
 

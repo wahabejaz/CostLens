@@ -1,11 +1,15 @@
 import * as path from 'path';
 import { CppStaticAnalysisRawResult } from '../integrations/cpp/cppStaticAnalyzer';
+import { JaxStaticAnalysisRawResult } from '../integrations/jax/jaxStaticAnalyzer';
 import { PythonStaticAnalysisRawResult, RawRadonFileResult } from '../integrations/python/pythonStaticAnalyzer';
 import { toPosixPath } from '../utils/platform';
 import {
   AnalyzedFunctionSummary,
   CostFinding,
   FindingSeverity,
+  JaxSuitabilityAnalysis,
+  JaxSuitabilityDiagnostic,
+  JaxTransformDetails,
   StaticAnalysisSummary,
 } from './findings';
 
@@ -235,6 +239,107 @@ export function normalizePythonStaticAnalysis(options: {
   return { summary, findings };
 }
 
+export interface NormalizedJaxAnalysis {
+  findings: CostFinding[];
+  diagnostics: JaxSuitabilityDiagnostic[];
+}
+
+/**
+ * Normalizes raw JAX suitability candidates/diagnostics into the CostLens Unified IR.
+ * JAX is optional: these findings are additive Python numerical-acceleration candidates.
+ */
+export function normalizeJaxStaticAnalysis(options: {
+  rootPath: string;
+  raw: JaxStaticAnalysisRawResult;
+}): NormalizedJaxAnalysis {
+  const findings: CostFinding[] = [];
+  const diagnostics: JaxSuitabilityDiagnostic[] = [];
+  let findingCounter = 1;
+
+  for (const fileRes of options.raw.results) {
+    if (fileRes.error) {
+      continue;
+    }
+    const resolvedFile = path.resolve(fileRes.filePath);
+    const relativePath = makeRelative(options.rootPath, resolvedFile);
+
+    for (const c of fileRes.candidates) {
+      const jaxTransform: JaxTransformDetails = {
+        transformationKind: c.transformationKind,
+        helperName: c.helperName,
+        requiredImport: c.requiredImport,
+        targetRange: c.targetRange,
+        originalSnippet: c.originalSnippet,
+        suggestedSnippet: c.suggestedSnippet,
+        inputDescription: c.inputDescription,
+        expectedComplexityDelta: c.expectedComplexityDelta,
+        title: c.title,
+        explanation: c.explanation,
+        rationale: c.rationale,
+        suggestedImprovement: c.suggestedImprovement,
+        assumptions: c.assumptions,
+        behaviorPreservationNotes: c.behaviorPreservationNotes,
+        edgeCaseWarnings: c.edgeCaseWarnings,
+        confidence: c.confidence,
+        confidenceReason: c.confidenceReason,
+        timeComplexity: c.timeComplexity,
+        spaceComplexity: c.spaceComplexity,
+      };
+      findings.push({
+        id: `py-jax-${findingCounter++}`,
+        language: 'python',
+        filePath: resolvedFile,
+        relativePath,
+        functionName: c.functionName,
+        range: c.range,
+        category: 'numerical-compute',
+        severity: 'medium',
+        sourceTool: 'costlens-jax-analyzer',
+        title: c.title,
+        explanation: c.explanation,
+        rationale: c.rationale,
+        suggestedImprovement: c.suggestedImprovement,
+        staticMetrics: {
+          isEstimate: true,
+          timeComplexity: c.timeComplexity,
+          spaceComplexity: c.spaceComplexity,
+          confidence: c.confidence,
+          confidenceReason: c.confidenceReason,
+        },
+        correlation: {
+          status: 'not-profiled',
+          explanation:
+            'Static JAX suitability candidate; run CostLens JAX verification & benchmark to confirm numerical equivalence and measure speedup.',
+        },
+        jaxTransform,
+      });
+    }
+
+    for (const u of fileRes.unsuitable) {
+      diagnostics.push({
+        relativePath,
+        functionName: u.functionName,
+        line: u.line,
+        reasons: [...u.reasons],
+      });
+    }
+  }
+
+  findings.sort((a, b) => {
+    const sevDiff = SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity];
+    if (sevDiff !== 0) {
+      return sevDiff;
+    }
+    const fileDiff = a.relativePath.localeCompare(b.relativePath);
+    if (fileDiff !== 0) {
+      return fileDiff;
+    }
+    return a.range.start.line - b.range.start.line;
+  });
+
+  return { findings, diagnostics };
+}
+
 /**
  * Normalizes raw C++ static analysis results into the CostLens Unified IR.
  */
@@ -399,6 +504,7 @@ export function mergeStaticAnalyses(
   const limitations = new Set<string>();
   let filesAnalyzed = 0;
   let classesFound = 0;
+  const jaxParts: JaxSuitabilityAnalysis[] = [];
 
   for (const part of parts) {
     filesAnalyzed += part.summary.filesAnalyzed;
@@ -412,6 +518,32 @@ export function mergeStaticAnalyses(
     for (const lim of part.summary.limitations) {
       limitations.add(lim);
     }
+    if (part.summary.jaxAnalysis) {
+      jaxParts.push(part.summary.jaxAnalysis);
+    }
+  }
+
+  let jaxAnalysis: JaxSuitabilityAnalysis | undefined;
+  if (jaxParts.length > 0) {
+    const jaxLimitations = new Set<string>();
+    const jaxUnsuitable: JaxSuitabilityDiagnostic[] = [];
+    let candidatesCount = 0;
+    let jaxAvailable = false;
+    let jaxVersion: string | undefined;
+    for (const part of jaxParts) {
+      candidatesCount += part.candidatesCount;
+      jaxUnsuitable.push(...part.unsuitable);
+      part.limitations.forEach((l) => jaxLimitations.add(l));
+      jaxAvailable = jaxAvailable || part.jaxAvailable;
+      jaxVersion = jaxVersion ?? part.jaxVersion;
+    }
+    jaxAnalysis = {
+      candidatesCount,
+      unsuitable: jaxUnsuitable,
+      limitations: Array.from(jaxLimitations),
+      jaxAvailable,
+      jaxVersion,
+    };
   }
 
   findings.sort((a, b) => {
@@ -442,6 +574,7 @@ export function mergeStaticAnalyses(
       functions,
       parseErrors,
       limitations: Array.from(limitations),
+      ...(jaxAnalysis ? { jaxAnalysis } : {}),
     },
   };
 }

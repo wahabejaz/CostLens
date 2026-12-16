@@ -2,6 +2,11 @@
 
 All notable changes to **CostLens** are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Optional JAX Numerical Acceleration:** Added dedicated JAX integration (`src/integrations/jax/`, `python/jax_analyzer.py`, `python/jax_runner.py`, `src/benchmarking/jaxBenchmarkRunner.ts`) that detects supported numerical Python functions, generates preview-only `jax.numpy`/`jax.jit`/`jax.vmap` candidates, verifies functional equivalence on auto-generated inputs, and benchmarks original vs. optimized implementations with JIT compilation accounting and synchronized asynchronous execution. Environment/dependency detection reports optional `jax`/`jaxlib` availability without importing JAX, and Reports A/B/C surface JAX suitability, badges, verification results, and JIT metadata. Existing rules and C++ workflows remain independent of JAX.
+
 ## [0.1.0] - 2026-12-14
 
 ### Added

@@ -33,6 +33,7 @@ After installing, open your workspace and run **`CostLens: Check Environment & D
 | **Radon** | Optional (cyclomatic/Halstead metrics) | `pip install radon` |
 | **Scalene** | Optional (Python sampling profiler) | `pip install scalene` (`cProfile+tracemalloc` runs automatically if absent) |
 | **pytest** | Optional (verification test runner) | `pip install pytest` (`unittest` works via Python stdlib) |
+| **JAX** | Optional (numerical acceleration previews, verification & benchmarking) | `python -m pip install jax` in the project environment or configured Python interpreter. Static analysis/previews work without JAX; non-JAX and C++ workflows are unaffected |
 | **C++ Compiler** | Optional (native C++ profile/benchmark) | Install VS C++ Build Tools (`cl.exe`), LLVM/Clang (`winget install LLVM.LLVM`), or MSYS2 `g++` |
 | **Google Benchmark** | Optional (C++ microbenchmarks) | `vcpkg install benchmark` or configure `costlens.googleBenchmarkPath` |
 | **PDF Renderer** | Optional (PDF export) | Microsoft Edge or Google Chrome (pre-installed on most Windows 10/11 machines) or `pip install weasyprint` |

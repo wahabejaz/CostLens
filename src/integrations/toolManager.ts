@@ -16,6 +16,8 @@ export interface ToolProbeStatus {
   version?: string;
   /** Interpreter that provides this tool (may differ from project venv). */
   python?: PythonCommandSpec;
+  /** Optional companion package version (e.g. jaxlib for jax). */
+  jaxlibVersion?: string;
   installHint?: string;
   reason?: string;
 }
@@ -30,6 +32,8 @@ export interface PythonToolchainStatus {
   python: PythonCommandSpec | null;
   radon: ToolProbeStatus;
   scalene: ToolProbeStatus;
+  /** Optional JAX numerical acceleration runtime (jax + jaxlib). */
+  jax?: ToolProbeStatus;
   misconfiguredTools?: MisconfiguredToolNotice[];
   limitations: string[];
 }
@@ -38,6 +42,7 @@ interface CombinedPythonProbeResult {
   spec: PythonCommandSpec;
   radon: { available: boolean; version?: string };
   scalene: { available: boolean; version?: string };
+  jax: { available: boolean; version?: string; jaxlibVersion?: string };
 }
 
 const SINGLE_PROBE_SCRIPT = [
@@ -59,7 +64,23 @@ const SINGLE_PROBE_SCRIPT = [
   '        scalene_info = {"available": True, "version": ver}',
   'except Exception:',
   '    pass',
-  'print(json.dumps({"version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}", "executable": sys.executable, "radon": radon_info, "scalene": scalene_info}))',
+  'jax_info = {"available": False, "version": None, "jaxlibVersion": None}',
+  'try:',
+  '    if importlib.util.find_spec("jax") is not None:',
+  '        jax_ver = "unknown"',
+  '        jaxlib_ver = None',
+  '        try:',
+  '            jax_ver = importlib.metadata.version("jax")',
+  '        except Exception:',
+  '            pass',
+  '        try:',
+  '            jaxlib_ver = importlib.metadata.version("jaxlib")',
+  '        except Exception:',
+  '            pass',
+  '        jax_info = {"available": True, "version": jax_ver, "jaxlibVersion": jaxlib_ver}',
+  'except Exception:',
+  '    pass',
+  'print(json.dumps({"version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}", "executable": sys.executable, "radon": radon_info, "scalene": scalene_info, "jax": jax_info}))',
 ].join('\n');
 
 async function probePythonWithTools(
@@ -80,6 +101,7 @@ async function probePythonWithTools(
       executable?: string;
       radon?: { available?: boolean; version?: string | null };
       scalene?: { available?: boolean; version?: string | null };
+      jax?: { available?: boolean; version?: string | null; jaxlibVersion?: string | null };
     };
     const version = parsed.version ?? '';
     if (!/^\d+\.\d+\.\d+/.test(version)) {
@@ -102,6 +124,11 @@ async function probePythonWithTools(
       scalene: {
         available: Boolean(parsed.scalene?.available),
         version: parsed.scalene?.version ?? undefined,
+      },
+      jax: {
+        available: Boolean(parsed.jax?.available),
+        version: parsed.jax?.version ?? undefined,
+        jaxlibVersion: parsed.jax?.jaxlibVersion ?? undefined,
       },
     };
   } catch {
@@ -236,6 +263,11 @@ export async function detectPythonToolchain(options: {
         installHint: 'Install Python 3.10+ and run: pip install scalene',
         reason: 'Python interpreter unavailable.',
       },
+      jax: {
+        available: false,
+        installHint: 'Install Python 3.10+ and run: pip install jax',
+        reason: 'Python interpreter unavailable.',
+      },
       ...(misconfiguredTools.length > 0 ? { misconfiguredTools } : {}),
       limitations,
     };
@@ -253,6 +285,7 @@ export async function detectPythonToolchain(options: {
 
   let radonStatus: ToolProbeStatus | undefined;
   let scaleneStatus: ToolProbeStatus | undefined;
+  let jaxStatus: ToolProbeStatus | undefined;
 
   if (primaryProbe.radon.available) {
     radonStatus = {
@@ -271,8 +304,16 @@ export async function detectPythonToolchain(options: {
         : undefined,
     };
   }
+  if (primaryProbe.jax.available) {
+    jaxStatus = {
+      available: true,
+      version: primaryProbe.jax.version,
+      jaxlibVersion: primaryProbe.jax.jaxlibVersion,
+      python,
+    };
+  }
 
-  if (!radonStatus || !scaleneStatus) {
+  if (!radonStatus || !scaleneStatus || !jaxStatus) {
     // Probe remaining interpreters once each in parallel only when primary lacks Radon or Scalene
     const remainingCandidates = candidates.slice(primaryCandidateIndex + 1);
     const probedFallbacks = await Promise.all(
@@ -308,7 +349,16 @@ export async function detectPythonToolchain(options: {
           reason: `Resolved from fallback Python (${fb.spec.executablePath}) since not installed in ${python.executablePath}.`,
         };
       }
-      if (radonStatus && scaleneStatus) {
+      if (!jaxStatus && fb.jax.available) {
+        jaxStatus = {
+          available: true,
+          version: fb.jax.version,
+          jaxlibVersion: fb.jax.jaxlibVersion,
+          python: fb.spec,
+          reason: `Resolved from fallback Python (${fb.spec.executablePath}) since not installed in ${python.executablePath}.`,
+        };
+      }
+      if (radonStatus && scaleneStatus && jaxStatus) {
         break;
       }
     }
@@ -335,10 +385,24 @@ export async function detectPythonToolchain(options: {
     };
   }
 
+  if (!jaxStatus) {
+    const installHint = `${python.displayPath} -m pip install jax`;
+    jaxStatus = {
+      available: false,
+      installHint,
+      reason:
+        'JAX is not installed; JAX acceleration previews remain available as static rewrites, while equivalence verification and benchmarking are disabled until JAX is installed.',
+    };
+    limitations.push(
+      `JAX is not installed (${installHint}). JAX acceleration previews are still generated statically; JAX verification and benchmarking require JAX.`
+    );
+  }
+
   return {
     python,
     radon: radonStatus,
     scalene: scaleneStatus,
+    jax: jaxStatus,
     ...(misconfiguredTools.length > 0 ? { misconfiguredTools } : {}),
     limitations,
   };
@@ -1040,6 +1104,29 @@ export function buildDependencyHealthReport(options: {
         ? `Scalene v${options.pythonToolchain.scalene.version ?? 'unknown'} (${options.pythonToolchain.scalene.reason ?? 'ready'})`
         : options.pythonToolchain.scalene.reason ?? 'Not installed; stdlib cProfile + tracemalloc + timeit runs automatically.',
     installHint: options.pythonToolchain.scalene.installHint ?? 'pip install scalene',
+  });
+
+  const jax = options.pythonToolchain.jax ?? {
+    available: false,
+    installHint: 'pip install jax',
+    reason: 'JAX package was not probed; JAX verification and benchmarking are unavailable.',
+  };
+  items.push({
+    id: 'jax',
+    name: 'JAX (Optional Numerical Acceleration Runtime)',
+    category: 'optional',
+    status: !options.trustedWorkspace
+      ? 'restricted'
+      : jax.available
+        ? 'available'
+        : 'missing',
+    version: jax.version,
+    detail: !options.trustedWorkspace
+      ? 'JAX execution is disabled in Restricted Mode; JAX previews are static rewrites only.'
+      : jax.available
+        ? `JAX v${jax.version ?? 'unknown'}${jax.jaxlibVersion ? ` (jaxlib v${jax.jaxlibVersion})` : ''}${jax.reason ? ` — ${jax.reason}` : ''}`
+        : jax.reason ?? 'Not installed; non-JAX Python and C++ analysis works normally.',
+    installHint: jax.installHint ?? 'pip install jax',
   });
 
   // Optional C++ tools

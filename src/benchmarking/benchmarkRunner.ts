@@ -11,6 +11,7 @@ import {
   SupportedLanguage,
 } from '../core/findings';
 import { prepareOptimizationCandidate } from '../core/optimizationEngine';
+import { isJaxFinding } from '../integrations/jax/jaxEnvironment';
 import { resolvePythonScriptsDir } from '../integrations/python/pythonStaticAnalyzer';
 import { CppToolchainStatus, PythonToolchainStatus } from '../integrations/toolManager';
 import {
@@ -21,6 +22,7 @@ import {
 import { runProcess } from '../security/processRunner';
 import { toPosixPath } from '../utils/platform';
 import { runCppOptimizationBenchmark } from './cppBenchmarkRunner';
+import { runJaxOptimizationBenchmark } from './jaxBenchmarkRunner';
 
 export type BenchmarkTestMode = 'auto' | 'pytest' | 'unittest' | 'none';
 
@@ -619,7 +621,18 @@ export async function benchmarkOptimizationBatch(options: {
             timeoutMs: options.timeoutMs,
             signal: options.signal,
           })
-        : await runPythonOptimizationBenchmark({
+        : isJaxFinding(target)
+          ? await runJaxOptimizationBenchmark({
+              rootPath: options.rootPath,
+              finding: target,
+              toolchain: fallbackPyToolchain,
+              runs: options.runs,
+              warmupRuns: options.warmupRuns,
+              extensionPath: options.extensionPath,
+              timeoutMs: options.timeoutMs,
+              signal: options.signal,
+            })
+          : await runPythonOptimizationBenchmark({
             rootPath: options.rootPath,
             finding: target,
             toolchain: fallbackPyToolchain,

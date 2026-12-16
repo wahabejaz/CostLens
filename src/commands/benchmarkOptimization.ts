@@ -8,8 +8,10 @@ import {
   runPythonOptimizationBenchmark,
 } from '../benchmarking/benchmarkRunner';
 import { runCppOptimizationBenchmark } from '../benchmarking/cppBenchmarkRunner';
+import { runJaxOptimizationBenchmark } from '../benchmarking/jaxBenchmarkRunner';
 import { CostFinding, ScannedFileInfo } from '../core/findings';
 import { rankOptimizationFindings } from '../core/optimizationEngine';
+import { isJaxFinding } from '../integrations/jax/jaxEnvironment';
 import { CppToolchainStatus, detectCppToolchain, detectPythonToolchain } from '../integrations/toolManager';
 import { resolveSafePath } from '../security/pathValidator';
 import { requireTrustedWorkspace } from '../security/workspaceTrust';
@@ -276,9 +278,15 @@ export function formatBenchmarkSummaryToast(
     b.memoryDeltaBytes !== undefined
       ? ` | Mem delta: ${b.memoryDeltaBytes >= 0 ? '+' : ''}${(b.memoryDeltaBytes / 1024).toFixed(1)} KiB`
       : '';
+  const jaxNote =
+    b.jax && typeof b.jax.jitCompileTimeMs === 'number'
+      ? ` | JIT compile (est.): ${b.jax.jitCompileTimeMs.toFixed(1)} ms excluded`
+      : b.jax && typeof b.jax.firstOptimizedCallMs === 'number'
+        ? ` | First optimized call: ${b.jax.firstOptimizedCallMs.toFixed(1)} ms excluded`
+        : '';
   return (
     `CostLens [${status}] ${label}: ${b.originalMedianMs.toFixed(2)} ms → ${b.optimizedMedianMs.toFixed(2)} ms` +
-    `${speedupNote}${memNote}`
+    `${speedupNote}${memNote}${jaxNote}`
   );
 }
 
@@ -322,14 +330,16 @@ export async function executeBenchmarkForFinding(
 
   store.setBenchmarking();
 
+  const isJaxCandidate = finding.language === 'python' && isJaxFinding(finding);
   const toolchain =
     finding.language === 'python'
-      ? snapshot.pythonToolchain ??
-        (await detectPythonToolchain({
-          rootPath,
-          configuredPythonPath,
-          timeoutMs,
-        }))
+      ? isJaxCandidate || !snapshot.pythonToolchain
+        ? await detectPythonToolchain({
+            rootPath,
+            configuredPythonPath,
+            timeoutMs,
+          })
+        : snapshot.pythonToolchain
       : undefined;
 
   const cppToolchain =
@@ -368,20 +378,31 @@ export async function executeBenchmarkForFinding(
                 timeoutMs,
                 signal: controller.signal,
               })
-            : await runPythonOptimizationBenchmark({
-                rootPath,
-                finding,
-                toolchain: toolchain!,
-                entryFile: workload.entryFile,
-                entryArgs: workload.entryArgs,
-                callExpression: workload.callExpression,
-                runs,
-                warmupRuns,
-                testMode,
-                extensionPath,
-                timeoutMs,
-                signal: controller.signal,
-              });
+            : isJaxCandidate
+              ? await runJaxOptimizationBenchmark({
+                  rootPath,
+                  finding,
+                  toolchain: toolchain!,
+                  runs,
+                  warmupRuns,
+                  extensionPath,
+                  timeoutMs,
+                  signal: controller.signal,
+                })
+              : await runPythonOptimizationBenchmark({
+                  rootPath,
+                  finding,
+                  toolchain: toolchain!,
+                  entryFile: workload.entryFile,
+                  entryArgs: workload.entryArgs,
+                  callExpression: workload.callExpression,
+                  runs,
+                  warmupRuns,
+                  testMode,
+                  extensionPath,
+                  timeoutMs,
+                  signal: controller.signal,
+                });
 
         store.recordFindingBenchmark(finding.id, {
           correctnessStatus: result.correctnessStatus,
@@ -508,11 +529,12 @@ export async function runBenchmarkOptimizationCommand(
 
   const targetLang = singleFinding?.language ?? targetFindings[0]?.language ?? 'python';
   const candidateFiles = scanSummary.files.filter((f) => f.language === targetLang);
-  const workload = await resolveBenchmarkWorkload(
-    scanSummary.rootPath,
-    candidateFiles,
-    singleFinding
-  );
+  const needsWorkloadSelection = singleFinding
+    ? !isJaxFinding(singleFinding)
+    : targetFindings.some((f) => !isJaxFinding(f));
+  const workload: BenchmarkWorkloadSelection | undefined = needsWorkloadSelection
+    ? await resolveBenchmarkWorkload(scanSummary.rootPath, candidateFiles, singleFinding)
+    : { entryArgs: [] };
   if (!workload) {
     return false;
   }
@@ -555,14 +577,16 @@ export async function runBenchmarkOptimizationCommand(
 
   store.setBenchmarking();
   const hasPy = targetFindings.some((f) => f.language === 'python');
+  const hasJax = targetFindings.some((f) => f.language === 'python' && isJaxFinding(f));
   const hasCpp = targetFindings.some((f) => f.language === 'cpp');
   const toolchain = hasPy
-    ? snapshot.pythonToolchain ??
-      (await detectPythonToolchain({
-        rootPath: scanSummary.rootPath,
-        configuredPythonPath,
-        timeoutMs,
-      }))
+    ? hasJax || !snapshot.pythonToolchain
+      ? await detectPythonToolchain({
+          rootPath: scanSummary.rootPath,
+          configuredPythonPath,
+          timeoutMs,
+        })
+      : snapshot.pythonToolchain
     : undefined;
   const cppToolchain = hasCpp
     ? await resolveCppToolchainForBenchmark({

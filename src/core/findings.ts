@@ -15,6 +15,7 @@ export type FindingCategory =
   | 'memory-allocation'
   | 'recursion'
   | 'io-or-blocking'
+  | 'numerical-compute'
   | 'other';
 
 export interface SourcePosition {
@@ -95,6 +96,23 @@ export interface CorrelationInfo {
 
 export type CorrectnessStatus = 'unverified' | 'passed' | 'failed' | 'inconclusive';
 
+export type JaxTransformationTemplate = 'elementwise-vmap' | 'reduction-vmap';
+
+export interface BenchmarkJaxDetails {
+  transformationKind?: JaxTransformationTemplate;
+  jitCompileTimeMs?: number;
+  firstOptimizedCallMs?: number;
+  syncStrategy?: string;
+  verificationCases?: number;
+  toleranceRtol?: number;
+  toleranceAtol?: number;
+  benchmarkSize?: number;
+  jaxVersion?: string;
+  jaxlibVersion?: string;
+  x64Enabled?: boolean;
+  devices?: string[];
+}
+
 export interface BenchmarkMetrics {
   runs: number;
   warmupRuns: number;
@@ -108,6 +126,7 @@ export interface BenchmarkMetrics {
   memoryDeltaBytes?: number;
   originalSamplesMs?: number[];
   optimizedSamplesMs?: number[];
+  jax?: BenchmarkJaxDetails;
   environment: RuntimeEnvironment;
 }
 
@@ -116,7 +135,8 @@ export type OptimizationCategory =
   | 'data-structure'
   | 'memory'
   | 'loop-hoisting'
-  | 'structure';
+  | 'structure'
+  | 'numerical-acceleration';
 
 export type EvidenceSource = 'profiler-confirmed' | 'static-estimate';
 
@@ -130,6 +150,34 @@ export interface OptimizationEditPreview {
   isSafeAutoApply: boolean;
   /** Optional module-level import line required by suggestedSnippet (e.g. 'import functools'). */
   requiredImport?: string;
+}
+
+export interface JaxOptimizationMetadata {
+  transformationKind: JaxTransformationTemplate;
+  requiresDependency: 'jax';
+  inputDescription: string;
+}
+
+export interface JaxTransformDetails {
+  transformationKind: JaxTransformationTemplate;
+  helperName: string;
+  requiredImport: string;
+  targetRange: SourceRange;
+  originalSnippet: string;
+  suggestedSnippet: string;
+  inputDescription: string;
+  expectedComplexityDelta: string;
+  title: string;
+  explanation: string;
+  rationale: string;
+  suggestedImprovement: string;
+  assumptions: string[];
+  behaviorPreservationNotes: string[];
+  edgeCaseWarnings: string[];
+  confidence: ConfidenceLevel;
+  confidenceReason: string;
+  timeComplexity?: string;
+  spaceComplexity?: string;
 }
 
 export interface OptimizationSuggestion {
@@ -148,6 +196,7 @@ export interface OptimizationSuggestion {
   behaviorPreservationNotes: string[];
   edgeCaseWarnings: string[];
   editPreview?: OptimizationEditPreview;
+  jax?: JaxOptimizationMetadata;
   candidateFilePath?: string;
   candidateCode?: string;
   correctnessStatus: CorrectnessStatus;
@@ -178,6 +227,7 @@ export interface CostFinding {
   runtimeMetrics?: RuntimeMetrics;
   correlation?: CorrelationInfo;
   optimization?: OptimizationSuggestion;
+  jaxTransform?: JaxTransformDetails;
 }
 
 export interface ScannedFileInfo {
@@ -255,6 +305,21 @@ export interface AnalyzedFunctionSummary {
   confidenceReason: string;
 }
 
+export interface JaxSuitabilityDiagnostic {
+  relativePath: string;
+  functionName: string;
+  line: number;
+  reasons: string[];
+}
+
+export interface JaxSuitabilityAnalysis {
+  candidatesCount: number;
+  unsuitable: JaxSuitabilityDiagnostic[];
+  limitations: string[];
+  jaxAvailable: boolean;
+  jaxVersion?: string;
+}
+
 export interface StaticAnalysisSummary {
   analyzedAt: string;
   durationMs: number;
@@ -269,6 +334,7 @@ export interface StaticAnalysisSummary {
   functions: AnalyzedFunctionSummary[];
   parseErrors: Array<{ relativePath: string; error: string }>;
   limitations: string[];
+  jaxAnalysis?: JaxSuitabilityAnalysis;
 }
 
 export interface ProfiledFunctionSummary {
@@ -321,6 +387,7 @@ export interface BenchmarkComparisonEntry {
   correctnessStatus: CorrectnessStatus;
   correctnessDetails?: string;
   benchmark?: BenchmarkMetrics;
+  jax?: JaxOptimizationMetadata;
   accepted?: boolean;
   notes?: string;
 }

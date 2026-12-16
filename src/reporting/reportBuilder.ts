@@ -5,6 +5,8 @@ import {
   CostFinding,
   EvidenceSource,
   FindingSeverity,
+  JaxSuitabilityAnalysis,
+  JaxTransformationTemplate,
   OptimizationCategory,
   OptimizationTransformationKind,
   ProfiledFunctionSummary,
@@ -18,6 +20,14 @@ import {
   rankOptimizationFindings,
 } from '../core/optimizationEngine';
 import { CppToolchainStatus, PythonToolchainStatus } from '../integrations/toolManager';
+
+export interface RecommendationJaxDetails {
+  transformationKind: JaxTransformationTemplate;
+  helperName?: string;
+  requiresDependency: string;
+  inputDescription?: string;
+  expectedComplexityDelta?: string;
+}
 
 export interface OptimizationRecommendationEntry {
   findingId: string;
@@ -40,6 +50,7 @@ export interface OptimizationRecommendationEntry {
   suggestedSnippet?: string;
   staticComplexity?: string;
   measuredSummary?: string;
+  jax?: RecommendationJaxDetails;
 }
 
 function formatMeasuredSummary(finding: CostFinding): string | undefined {
@@ -74,6 +85,22 @@ function buildOptimizationRecommendations(
 
   return ranked.map((f) => {
     const opt = f.optimization!;
+    const jaxTransform = f.jaxTransform;
+    const jaxMeta = opt.jax;
+    const jax: RecommendationJaxDetails | undefined =
+      jaxTransform || jaxMeta
+        ? {
+            transformationKind:
+              jaxTransform?.transformationKind ??
+              jaxMeta?.transformationKind ??
+              'elementwise-vmap',
+            helperName: jaxTransform?.helperName,
+            requiresDependency: jaxMeta?.requiresDependency ?? 'jax',
+            inputDescription: jaxTransform?.inputDescription ?? jaxMeta?.inputDescription,
+            expectedComplexityDelta:
+              jaxTransform?.expectedComplexityDelta ?? opt.expectedComplexityDelta,
+          }
+        : undefined;
     return {
       findingId: f.id,
       relativePath: f.relativePath,
@@ -98,6 +125,7 @@ function buildOptimizationRecommendations(
       suggestedSnippet: opt.editPreview?.suggestedSnippet,
       staticComplexity: f.staticMetrics?.timeComplexity,
       measuredSummary: formatMeasuredSummary(f),
+      ...(jax ? { jax } : {}),
     };
   });
 }
@@ -126,10 +154,13 @@ export interface PreExecutionReport {
     pythonVersion?: string;
     radonVersion?: string;
     radonInstallHint?: string;
+    jaxVersion?: string;
+    jaxInstallHint?: string;
     cppCompiler?: string;
     clangAst?: string;
     clangTidy?: string;
   };
+  jaxAnalysis?: JaxSuitabilityAnalysis;
   potentiallyExpensiveFunctions: AnalyzedFunctionSummary[];
   cpuConcerns: CostFinding[];
   memoryConcerns: CostFinding[];
@@ -184,6 +215,11 @@ export function buildPreExecutionReport(options: {
       pythonVersion: toolchain?.python?.version,
       radonVersion: toolchain?.radon.available ? toolchain.radon.version : undefined,
       radonInstallHint: toolchain?.radon.available ? undefined : toolchain?.radon.installHint,
+      jaxVersion: toolchain?.jax?.available ? toolchain.jax.version : undefined,
+      jaxInstallHint:
+        toolchain?.jax && !toolchain.jax.available
+          ? toolchain.jax.installHint ?? 'pip install jax'
+          : undefined,
       cppCompiler: cppToolchain?.compiler
         ? `${cppToolchain.compiler.kind} ${cppToolchain.compiler.version}`
         : cppToolchain
@@ -200,6 +236,7 @@ export function buildPreExecutionReport(options: {
           : 'Built-in C++ checks fallback'
         : undefined,
     },
+    jaxAnalysis: analysisSummary.jaxAnalysis,
     potentiallyExpensiveFunctions,
     cpuConcerns: findings.filter((f) =>
       ['nested-loop', 'repeated-computation', 'inefficient-lookup', 'inefficient-algorithm', 'recursion'].includes(
@@ -343,6 +380,7 @@ export interface OptimizationComparisonReport {
     regressedCount: number;
     bestSpeedupFactor?: number;
     bestMemorySavingsBytes?: number;
+    jaxBenchmarkedCount?: number;
   };
   comparisons: BenchmarkComparisonEntry[];
   unbenchmarkedRecommendations: OptimizationRecommendationEntry[];
@@ -423,6 +461,8 @@ export function buildOptimizationComparisonReport(options: {
       regressedCount: benchmarkSummary.regressedCount,
       bestSpeedupFactor,
       bestMemorySavingsBytes,
+      jaxBenchmarkedCount: sortedComparisons.filter((c) => Boolean(c.jax || c.benchmark?.jax))
+        .length,
     },
     comparisons: sortedComparisons,
     unbenchmarkedRecommendations,
