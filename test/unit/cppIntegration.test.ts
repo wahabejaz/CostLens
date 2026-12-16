@@ -581,7 +581,10 @@ describe('Phase 6 — C++ Integration (Static Analysis, Callgrind, Optimizations
         });
 
         assert.strictEqual(benchRes.correctnessStatus, 'inconclusive', benchRes.correctnessDetails);
-        assert.ok(benchRes.correctnessDetails.includes('Stdout-only check'));
+        assert.ok(
+          benchRes.correctnessDetails.includes('Stdout-only check'),
+          `Expected stdout-only correctness details; received: ${benchRes.correctnessDetails}`
+        );
         assert.strictEqual(benchRes.benchmark?.speedupFactor, undefined);
         assert.ok(benchRes.candidateCode?.includes("'\\n'"));
         assert.ok(!benchRes.candidateCode?.includes('std::endl'));
@@ -1122,7 +1125,10 @@ describe('Phase 6 — C++ Integration (Static Analysis, Callgrind, Optimizations
           compileCommands: parsedCc,
           timeoutMs: 5000,
           runProcessFn: async (cmd, args, opts) => {
-            capturedCalls.push({ cmd, args: [...args], pathEnv: opts?.env?.PATH });
+            const pathEnv = Object.entries(opts?.env ?? {}).find(
+              ([key]) => key.toUpperCase() === 'PATH'
+            )?.[1];
+            capturedCalls.push({ cmd, args: [...args], pathEnv });
             const isCandRun = path.basename(cmd).startsWith('test_cand_');
             const isOrigRun = path.basename(cmd).startsWith('test_orig_');
             return {

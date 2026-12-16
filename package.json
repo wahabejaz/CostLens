@@ -2,7 +2,7 @@
   "name": "costlens",
   "displayName": "CostLens",
   "description": "Intelligent project-level code cost analysis and optimization extension for Python and C++.",
-  "version": "0.1.0",
+  "version": "0.2.1",
   "publisher": "costlens",
   "license": "MIT",
   "icon": "resources/costlens-icon.png",

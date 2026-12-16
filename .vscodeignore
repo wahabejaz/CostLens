@@ -21,3 +21,5 @@ costlens-*-report.pdf
 *.vsix
 .DS_Store
 Thumbs.db
+CostLens_Copyright_Submission/**
+docs/report-assets/**
